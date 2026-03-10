@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import csv
 import io
 import json
@@ -15,10 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.impute import SimpleImputer
-from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
-from sklearn.model_selection import train_test_split
+
+from model import run_model_iteration
 
 
 DATA_DIR = Path("data")
@@ -28,70 +27,10 @@ TEST_FILE = "test.csv"
 SAMPLE_SUBMISSION_FILE = "sample_submission.csv"
 PRIMARY_METRIC_NAME = "roc_auc"
 PRIMARY_METRIC_DIRECTION = "maximize"
-RANDOM_SEED = 42
-VALIDATION_SIZE = 0.2
-MODEL_SELECTION_VALIDATION_SIZE = 0.15
-DEFAULT_NOTES = "baseline logistic regression"
+DEFAULT_NOTES = "baseline tabular model"
 DEFAULT_SUBMISSION_FILE = "submission.csv"
-SERVICE_COUNT_COLUMNS = [
-    "PhoneService",
-    "MultipleLines",
-    "OnlineSecurity",
-    "OnlineBackup",
-    "DeviceProtection",
-    "TechSupport",
-    "StreamingTV",
-    "StreamingMovies",
-]
-ENGINEERED_FEATURES = [
-    "service_yes_count",
-    "avg_monthly_charge",
-    "charge_delta",
-    "is_month_to_month_fiber",
-]
-MODEL_CONFIGS = [
-    {
-        "learning_rate": 0.05,
-        "max_iter": 300,
-        "max_leaf_nodes": 63,
-        "min_samples_leaf": 100,
-        "l2_regularization": 1.0,
-        "early_stopping": True,
-        "validation_fraction": 0.1,
-        "n_iter_no_change": 20,
-    },
-    {
-        "learning_rate": 0.03,
-        "max_iter": 500,
-        "max_leaf_nodes": 127,
-        "min_samples_leaf": 60,
-        "l2_regularization": 0.0,
-        "early_stopping": True,
-        "validation_fraction": 0.1,
-        "n_iter_no_change": 30,
-    },
-    {
-        "learning_rate": 0.04,
-        "max_iter": 450,
-        "max_leaf_nodes": 95,
-        "min_samples_leaf": 80,
-        "l2_regularization": 0.1,
-        "early_stopping": True,
-        "validation_fraction": 0.1,
-        "n_iter_no_change": 25,
-    },
-    {
-        "learning_rate": 0.06,
-        "max_iter": 350,
-        "max_leaf_nodes": 95,
-        "min_samples_leaf": 50,
-        "l2_regularization": 0.0,
-        "early_stopping": True,
-        "validation_fraction": 0.1,
-        "n_iter_no_change": 20,
-    },
-]
-DEFAULT_MODEL_CONFIG = MODEL_CONFIGS[0]
+HISTORY_ERROR_LIMIT = 600
+LAST_RESULT_ERROR_LIMIT = 4000
 DEFAULT_KAGGLE_CONFIG = {
     "competition": None,
     "poll_interval_seconds": 15,
@@ -134,7 +73,7 @@ def write_json(path: Path, payload: Any) -> None:
 def merge_current_plan_defaults(current_plan: Dict[str, Any]) -> Dict[str, Any]:
     merged_plan = {
         "goal": "Improve local validation performance without making the project more complex.",
-        "notes": "Start with the logistic regression baseline and change only one thing per experiment.",
+        "notes": "Work from the current best model and only keep revisions that improve the score.",
         "next_experiment_id": 1,
         "primary_metric_direction": PRIMARY_METRIC_DIRECTION,
         "primary_metric_name": PRIMARY_METRIC_NAME,
@@ -176,8 +115,7 @@ def infer_id_columns(
     target_column: str,
 ) -> List[str]:
     sample_columns = [column for column in sample_submission_df.columns if column != target_column]
-    id_like = [column for column in sample_columns if column in train_df.columns and column in test_df.columns]
-    return id_like
+    return [column for column in sample_columns if column in train_df.columns and column in test_df.columns]
 
 
 def encode_binary_target(target_series: pd.Series) -> pd.Series:
@@ -199,155 +137,6 @@ def encode_binary_target(target_series: pd.Series) -> pd.Series:
     if unknown_values:
         raise ValueError(f"Unsupported target labels: {unknown_values}")
     return normalized.map(mapping).astype(int)
-
-
-def build_feature_frame(
-    train_df: pd.DataFrame,
-    id_columns: List[str],
-    target_column: Optional[str] = None,
-) -> pd.DataFrame:
-    drop_columns = set(id_columns)
-    if target_column is not None:
-        drop_columns.add(target_column)
-    feature_columns = [column for column in train_df.columns if column not in drop_columns]
-    feature_frame = train_df[feature_columns].copy()
-    return add_engineered_features(feature_frame)
-
-
-def add_engineered_features(feature_frame: pd.DataFrame) -> pd.DataFrame:
-    engineered_frame = feature_frame.copy()
-
-    engineered_frame["service_yes_count"] = sum(
-        (engineered_frame[column].astype("string") == "Yes").astype(int) for column in SERVICE_COUNT_COLUMNS
-    )
-    engineered_frame["avg_monthly_charge"] = engineered_frame["TotalCharges"] / engineered_frame["tenure"].clip(lower=1)
-    engineered_frame["charge_delta"] = engineered_frame["MonthlyCharges"] - engineered_frame["avg_monthly_charge"]
-    engineered_frame["is_month_to_month_fiber"] = (
-        (engineered_frame["Contract"].astype("string") == "Month-to-month")
-        & (engineered_frame["InternetService"].astype("string") == "Fiber optic")
-    ).astype(int)
-    return engineered_frame
-
-
-def infer_native_categorical_columns(feature_frame: pd.DataFrame) -> List[str]:
-    categorical_columns: List[str] = []
-    for column in feature_frame.columns:
-        series = feature_frame[column]
-        if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
-            categorical_columns.append(column)
-            continue
-        if pd.api.types.is_bool_dtype(series):
-            categorical_columns.append(column)
-            continue
-        if pd.api.types.is_numeric_dtype(series) and series.nunique(dropna=False) <= 2:
-            categorical_columns.append(column)
-    return categorical_columns
-
-
-def prepare_native_categorical_features(
-    train_features: pd.DataFrame,
-    test_features: pd.DataFrame,
-) -> Tuple[pd.DataFrame, pd.DataFrame, List[str], List[str]]:
-    prepared_train = train_features.copy()
-    prepared_test = test_features.copy()
-
-    categorical_columns = infer_native_categorical_columns(prepared_train)
-    numeric_columns = [column for column in prepared_train.columns if column not in categorical_columns]
-
-    if numeric_columns:
-        imputer = SimpleImputer(strategy="median")
-        prepared_train[numeric_columns] = imputer.fit_transform(prepared_train[numeric_columns])
-        prepared_test[numeric_columns] = imputer.transform(prepared_test[numeric_columns])
-
-    for column in categorical_columns:
-        train_values = prepared_train[column].astype("string").fillna("__missing__")
-        test_values = prepared_test[column].astype("string").fillna("__missing__")
-        categories = sorted(set(train_values.tolist()) | set(test_values.tolist()))
-        prepared_train[column] = pd.Categorical(train_values, categories=categories)
-        prepared_test[column] = pd.Categorical(test_values, categories=categories)
-
-    return prepared_train, prepared_test, categorical_columns, numeric_columns
-
-
-def build_model(model_config: Dict[str, Any]) -> HistGradientBoostingClassifier:
-    return HistGradientBoostingClassifier(
-        categorical_features="from_dtype",
-        early_stopping=model_config["early_stopping"],
-        l2_regularization=model_config["l2_regularization"],
-        learning_rate=model_config["learning_rate"],
-        max_iter=model_config["max_iter"],
-        max_leaf_nodes=model_config["max_leaf_nodes"],
-        min_samples_leaf=model_config["min_samples_leaf"],
-        n_iter_no_change=model_config["n_iter_no_change"],
-        random_state=RANDOM_SEED,
-        validation_fraction=model_config["validation_fraction"],
-    )
-
-
-def build_submission_frame(
-    model: HistGradientBoostingClassifier,
-    test_raw_df: pd.DataFrame,
-    test_features: pd.DataFrame,
-    sample_submission_df: pd.DataFrame,
-) -> Tuple[pd.DataFrame, str, List[str]]:
-    prediction_column = sample_submission_df.columns[-1]
-    submission_id_columns = list(sample_submission_df.columns[:-1])
-
-    submission_df = sample_submission_df.copy()
-    for column in submission_id_columns:
-        if column not in test_raw_df.columns:
-            raise ValueError(f"Submission id column '{column}' is missing from test.csv")
-        submission_df[column] = test_raw_df[column].values
-
-    probabilities = model.predict_proba(test_features)[:, 1]
-    submission_df[prediction_column] = probabilities
-    return submission_df, prediction_column, submission_id_columns
-
-
-def evaluate_model(
-    model: HistGradientBoostingClassifier,
-    features: pd.DataFrame,
-    target: pd.Series,
-) -> Dict[str, float]:
-    probabilities = model.predict_proba(features)[:, 1]
-    predictions = (probabilities >= 0.5).astype(int)
-    return {
-        "roc_auc": float(roc_auc_score(target, probabilities)),
-        "log_loss": float(log_loss(target, probabilities)),
-        "accuracy": float(accuracy_score(target, predictions)),
-    }
-
-
-def select_model_config(
-    train_features: pd.DataFrame,
-    train_target: pd.Series,
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-    inner_train_features, inner_valid_features, inner_train_target, inner_valid_target = train_test_split(
-        train_features,
-        train_target,
-        test_size=MODEL_SELECTION_VALIDATION_SIZE,
-        random_state=RANDOM_SEED,
-        stratify=train_target,
-    )
-
-    best_config = DEFAULT_MODEL_CONFIG
-    best_score = float("-inf")
-    selection_results: List[Dict[str, Any]] = []
-    for model_config in MODEL_CONFIGS:
-        model = build_model(model_config)
-        model.fit(inner_train_features, inner_train_target)
-        inner_score = float(roc_auc_score(inner_valid_target, model.predict_proba(inner_valid_features)[:, 1]))
-        selection_results.append(
-            {
-                "config": dict(model_config),
-                "inner_roc_auc": inner_score,
-            }
-        )
-        if inner_score > best_score:
-            best_score = inner_score
-            best_config = model_config
-
-    return dict(best_config), selection_results
 
 
 def get_git_metadata(repo_root: Path) -> Dict[str, Any]:
@@ -402,6 +191,26 @@ def prepare_state(state_dir: Path) -> Tuple[Dict[str, Any], List[Dict[str, Any]]
     return current_plan, history, last_result
 
 
+def compact_text(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    return text[:limit] + "...<truncated>"
+
+
+def compact_result(result: Dict[str, Any], error_limit: int) -> Dict[str, Any]:
+    compacted = copy.deepcopy(result)
+
+    kaggle_payload = compacted.get("kaggle")
+    if isinstance(kaggle_payload, dict) and isinstance(kaggle_payload.get("submission_error"), str):
+        kaggle_payload["submission_error"] = compact_text(kaggle_payload["submission_error"], error_limit)
+
+    error_payload = compacted.get("error")
+    if isinstance(error_payload, dict) and isinstance(error_payload.get("traceback"), str):
+        error_payload["traceback"] = compact_text(error_payload["traceback"], error_limit)
+
+    return compacted
+
+
 def get_best_completed_metric(history: List[Dict[str, Any]]) -> Optional[float]:
     best_completed_metrics = []
     for entry in history:
@@ -443,7 +252,7 @@ def record_result(
     history: List[Dict[str, Any]],
     result: Dict[str, Any],
 ) -> None:
-    history.append(result)
+    history.append(compact_result(result, HISTORY_ERROR_LIMIT))
 
     updated_plan = dict(current_plan)
     updated_kaggle_config = dict(DEFAULT_KAGGLE_CONFIG)
@@ -465,7 +274,7 @@ def record_result(
     updated_plan["kaggle"] = updated_kaggle_config
 
     write_json(state_dir / "history.json", history)
-    write_json(state_dir / "last_result.json", result)
+    write_json(state_dir / "last_result.json", compact_result(result, LAST_RESULT_ERROR_LIMIT))
     write_json(state_dir / "current_plan.json", updated_plan)
 
 
@@ -495,6 +304,7 @@ def should_submit_to_kaggle(
     kaggle_config: Dict[str, Any],
     improved_best: bool,
 ) -> Tuple[bool, str]:
+    del experiment_id
     competition = kaggle_config.get("competition")
     if not competition:
         return False, "Kaggle competition is not configured"
@@ -632,10 +442,9 @@ def maybe_submit_to_kaggle(
     kaggle_config: Dict[str, Any],
     experiment_id: int,
     improved_best: bool,
-    model: HistGradientBoostingClassifier,
-    test_raw_df: pd.DataFrame,
-    test_features: pd.DataFrame,
-    sample_submission_df: pd.DataFrame,
+    submission_df: pd.DataFrame,
+    prediction_column: str,
+    submission_id_columns: List[str],
 ) -> Dict[str, Any]:
     should_submit, reason = should_submit_to_kaggle(experiment_id, kaggle_config, improved_best)
     submission_info: Dict[str, Any] = {
@@ -651,14 +460,7 @@ def maybe_submit_to_kaggle(
     if not submission_file.is_absolute():
         submission_file = repo_root / submission_file
 
-    submission_df, prediction_column, submission_id_columns = build_submission_frame(
-        model=model,
-        test_raw_df=test_raw_df,
-        test_features=test_features,
-        sample_submission_df=sample_submission_df,
-    )
     submission_df.to_csv(submission_file, index=False)
-
     submission_message = f"automl-loop experiment {experiment_id}"
     submission_info.update(
         {
@@ -706,62 +508,15 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
 
     target_column = infer_target_column(train_df, test_df, sample_submission_df)
     id_columns = infer_id_columns(train_df, test_df, sample_submission_df, target_column)
+    encoded_target = encode_binary_target(train_df[target_column])
 
-    feature_frame = build_feature_frame(train_df, id_columns=id_columns, target_column=target_column)
-    test_feature_frame = build_feature_frame(test_df, id_columns=id_columns)
-    feature_frame, test_feature_frame, categorical_columns, numeric_columns = prepare_native_categorical_features(
-        train_features=feature_frame,
-        test_features=test_feature_frame,
-    )
-    target = encode_binary_target(train_df[target_column])
-
-    train_features, valid_features, train_target, valid_target = train_test_split(
-        feature_frame,
-        target,
-        test_size=VALIDATION_SIZE,
-        random_state=RANDOM_SEED,
-        stratify=target,
-    )
-
-    selected_model_config, selection_results = select_model_config(train_features, train_target)
-    model = build_model(selected_model_config)
-    model.fit(train_features, train_target)
-    metrics = evaluate_model(model, valid_features, valid_target)
-
-    return (
-        {
-            "data_summary": {
-                "id_columns": id_columns,
-                "num_rows": int(len(train_df)),
-                "num_test_rows": int(len(test_df)),
-                "num_features": int(feature_frame.shape[1]),
-                "target_column": target_column,
-                "validation_size": VALIDATION_SIZE,
-            },
-            "metrics": metrics,
-            "model": {
-                "name": "hist_gradient_boosting",
-                "params": selected_model_config,
-                "preprocessing": {
-                    "categorical": "shared pandas categories with native categorical splits",
-                    "numeric": "median_impute",
-                },
-                "engineered_features": ENGINEERED_FEATURES,
-                "categorical_columns": categorical_columns,
-                "numeric_columns": numeric_columns,
-                "selection": {
-                    "strategy": "single_inner_holdout",
-                    "validation_size": MODEL_SELECTION_VALIDATION_SIZE,
-                    "candidate_results": selection_results,
-                },
-            },
-        },
-        {
-            "pipeline": model,
-            "sample_submission_df": sample_submission_df,
-            "test_features": test_feature_frame,
-            "test_raw_df": test_df,
-        },
+    return run_model_iteration(
+        train_df=train_df,
+        test_df=test_df,
+        sample_submission_df=sample_submission_df,
+        target_column=target_column,
+        id_columns=id_columns,
+        encoded_target=encoded_target,
     )
 
 
@@ -779,7 +534,6 @@ def main() -> int:
     try:
         experiment_payload, runtime_artifacts = run_experiment(args)
         current_metric = experiment_payload["metrics"][PRIMARY_METRIC_NAME]
-        status = "completed"
         best_so_far = current_metric
         if previous_best_metric is not None:
             if PRIMARY_METRIC_DIRECTION == "maximize":
@@ -809,7 +563,7 @@ def main() -> int:
             "primary_metric_name": PRIMARY_METRIC_NAME,
             "submission_id": None,
             "started_at": started_at,
-            "status": status,
+            "status": "completed",
         }
         result.update(experiment_payload)
 
@@ -818,10 +572,9 @@ def main() -> int:
             kaggle_config=kaggle_config,
             experiment_id=experiment_id,
             improved_best=improved_best,
-            model=runtime_artifacts["pipeline"],
-            test_raw_df=runtime_artifacts["test_raw_df"],
-            test_features=runtime_artifacts["test_features"],
-            sample_submission_df=runtime_artifacts["sample_submission_df"],
+            submission_df=runtime_artifacts["submission_df"],
+            prediction_column=runtime_artifacts["prediction_column"],
+            submission_id_columns=runtime_artifacts["submission_id_columns"],
         )
         result["kaggle"] = kaggle_result
         result["kaggle_public_score"] = kaggle_result.get("kaggle_public_score")

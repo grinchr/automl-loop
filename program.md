@@ -10,6 +10,7 @@ Read these files first:
 
 - `README.md`
 - `experiment.py`
+- `model.py`
 - `state/current_plan.json`
 - `state/history.json`
 - `state/last_result.json`
@@ -29,7 +30,8 @@ If Kaggle is configured, the run should submit the current model and record the 
 For this first version:
 
 - prefer high-expected-value changes over tiny cosmetic tweaks
-- keep the code in one main experiment entrypoint
+- keep normal score-bearing changes inside `model.py`
+- treat `experiment.py` as stable harness code unless the harness itself is broken
 - do not add EDA systems, sub-agents, branching search, artifact registries, or large abstractions
 - do not add Kaggle submission automation unless it is trivial and clearly needed
 - adding a package is allowed if it is justified by the experiment
@@ -44,7 +46,7 @@ One Codex session must do exactly one scored iteration:
 
 1. Inspect the current best result and recent history.
 2. Choose one promising score-improvement direction.
-3. Make the code changes needed for that direction.
+3. Make the code changes needed for that direction, normally in `model.py`.
 4. Run exactly one scored iteration through `./scripts/run_one.sh`.
 5. Read the updated state files and stop.
 
@@ -72,13 +74,15 @@ If the Kaggle competition name is missing, update `state/current_plan.json` or p
 - use `./scripts/run_one.sh` even when adding or removing dependencies so the package change is kept or discarded together with the experiment
 
 Avoid bypassing `./scripts/run_one.sh` for normal iterations. Running `experiment.py` directly is only for debugging the experiment harness itself.
+Use `./scripts/run_one.sh` or `uv run python ...`; do not rely on plain `python` being available on `PATH`.
 
 ## Constraints
 
 - Keep the train/validation split deterministic.
 - Keep result writing compatible with the existing `state/*.json` files.
 - Keep the Kaggle submission path compatible with `submission.csv` and the existing state fields.
-- Prefer editing `experiment.py` over creating new modules unless the file becomes genuinely hard to read.
+- Prefer editing `model.py` over editing the harness.
+- Only change `experiment.py` when the stable harness itself needs fixing.
 - Do not rely on chat history. The repo state is the source of truth.
 - Stop after one scored iteration. Do not start a second run in the same Codex session.
 - Do not get stuck doing only micro-hyperparameter nudges if a stronger model or preprocessing change is more promising.

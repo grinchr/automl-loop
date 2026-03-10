@@ -4,14 +4,16 @@ Minimal autonomous ML experiment loop for a Kaggle-style tabular competition.
 
 This first version is intentionally small:
 
-- `experiment.py` loads `data/train.csv`, performs a deterministic train/validation split, trains a simple baseline, optionally submits to Kaggle, and writes structured results to `state/`.
+- `experiment.py` is the stable harness for data loading, result recording, and Kaggle submission.
+- `model.py` contains the score-bearing model, preprocessing, and feature logic that the agent normally edits.
 - `program.md` tells a coding agent how to run exactly one experiment per session.
 - `scripts/run_one.sh` owns the git experiment workflow: one commit per experiment, keep only improving commits, reset losing code changes.
 - `scripts/loop.sh` starts fresh Codex sessions repeatedly so the loop can continue without chat history.
 
 ## Files
 
-- `experiment.py` - single experiment entrypoint
+- `experiment.py` - stable harness
+- `model.py` - single editable model entrypoint
 - `program.md` - instructions for one Codex session
 - `state/current_plan.json` - small persistent plan and experiment counter
 - `state/history.json` - all recorded experiment results
@@ -80,6 +82,8 @@ uv run python experiment.py --notes "baseline logistic regression"
 
 Running `experiment.py` directly skips the git keep/discard workflow. Use `scripts/run_one.sh` for the full autonomous experiment loop.
 
+Normal model changes should go in `model.py`. Keep `experiment.py` focused on the stable harness.
+
 To force a competition name for one run:
 
 ```bash
@@ -93,6 +97,7 @@ The script writes:
 - `state/current_plan.json`
 
 The state files also record whether the experiment commit was kept or discarded.
+Large error payloads are compacted before they are written so `state/history.json` does not grow from repeated network stack traces.
 
 If a Kaggle competition is configured and the run is a new local best, the same run also:
 
