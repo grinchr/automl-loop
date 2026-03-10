@@ -50,7 +50,7 @@ Set the competition name in one of these places:
 3. `KAGGLE_COMPETITION`
 4. `--competition <competition-name>` when running `experiment.py`
 
-The checked-in default is `null`, which means local validation still runs but Kaggle submission is skipped.
+The checked-in repo state currently uses `playground-series-s6e3`.
 
 ## Run one experiment manually
 

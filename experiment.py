@@ -46,7 +46,6 @@ DEFAULT_KAGGLE_CONFIG = {
     "poll_timeout_seconds": 600,
     "public_score_direction": "maximize",
     "submission_file": DEFAULT_SUBMISSION_FILE,
-    "submit_every_n_experiments": 5,
 }
 
 
