@@ -1,0 +1,11 @@
+[project]
+name = "automl-loop"
+version = "0.1.0"
+description = "Minimal autonomous experiment loop for Kaggle-style tabular ML"
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "scikit-learn>=1.5",
+]
