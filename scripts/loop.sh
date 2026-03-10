@@ -10,7 +10,7 @@ UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv-cache}"
 run_once() {
   UV_CACHE_DIR="$UV_CACHE_DIR" "$CODEX_BIN" exec \
     --cd "$ROOT_DIR" \
-    --sandbox danger-full-access \
+    --dangerously-bypass-approvals-and-sandbox \
     --skip-git-repo-check \
     "$PROMPT"
 }

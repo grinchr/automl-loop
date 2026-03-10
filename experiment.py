@@ -38,7 +38,7 @@ DEFAULT_NOTES = "baseline logistic regression"
 DEFAULT_SUBMISSION_FILE = "submission.csv"
 MODEL_CONFIG = {
     "solver": "saga",
-    "C": 100.0,
+    "C": 1000.0,
     "max_iter": 400,
 }
 DEFAULT_KAGGLE_CONFIG = {
@@ -170,7 +170,7 @@ def build_pipeline(feature_frame: pd.DataFrame) -> Pipeline:
                 "numeric",
                 Pipeline(
                     steps=[
-                        ("imputer", SimpleImputer(strategy="median")),
+                        ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
                         ("scaler", StandardScaler()),
                     ]
                 ),
@@ -622,7 +622,7 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
                 "params": dict(MODEL_CONFIG),
                 "preprocessing": {
                     "categorical": "most_frequent_impute + one_hot",
-                    "numeric": "median_impute + standard_scale",
+                    "numeric": "median_impute + missing_indicator + standard_scale",
                 },
             },
         },

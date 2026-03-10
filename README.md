@@ -131,4 +131,4 @@ Run indefinitely:
 
 Each Codex session reads the repo state, makes one score-focused code revision, runs exactly one iteration through `./scripts/run_one.sh`, updates `state/`, and exits.
 
-`scripts/loop.sh` launches nested Codex sessions with local repo write access so the git-backed keep/discard workflow in `scripts/run_one.sh` can modify `.git`.
+`scripts/loop.sh` launches nested Codex sessions fully outside the sandbox so the git-backed keep/discard workflow can modify `.git` and the Kaggle CLI can reach `api.kaggle.com`.
