@@ -4,15 +4,20 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
+from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.model_selection import train_test_split
 
 
 RANDOM_SEED = 42
 VALIDATION_SIZE = 0.2
 MODEL_SELECTION_VALIDATION_SIZE = 0.15
+BLEND_WEIGHTS = [1.0, 0.95, 0.9, 0.85, 0.8]
 SERVICE_COUNT_COLUMNS = [
     "PhoneService",
     "MultipleLines",
@@ -29,6 +34,11 @@ ENGINEERED_FEATURES = [
     "charge_delta",
     "is_month_to_month_fiber",
 ]
+LOGISTIC_MODEL_PARAMS = {
+    "C": 1000.0,
+    "max_iter": 400,
+    "solver": "saga",
+}
 MODEL_CONFIGS = [
     {
         "learning_rate": 0.05,
@@ -157,12 +167,48 @@ def build_model(model_config: Dict[str, Any]) -> HistGradientBoostingClassifier:
     )
 
 
-def evaluate_model(
-    model: HistGradientBoostingClassifier,
-    features: pd.DataFrame,
+def build_logistic_model(feature_frame: pd.DataFrame) -> Pipeline:
+    categorical_columns = infer_native_categorical_columns(feature_frame)
+    numeric_columns = [column for column in feature_frame.columns if column not in categorical_columns]
+
+    return Pipeline(
+        steps=[
+            (
+                "preprocess",
+                ColumnTransformer(
+                    transformers=[
+                        (
+                            "numeric",
+                            Pipeline(
+                                steps=[
+                                    ("imputer", SimpleImputer(strategy="median")),
+                                    ("scaler", StandardScaler()),
+                                ]
+                            ),
+                            numeric_columns,
+                        ),
+                        (
+                            "categorical",
+                            Pipeline(
+                                steps=[
+                                    ("imputer", SimpleImputer(strategy="most_frequent")),
+                                    ("encoder", OneHotEncoder(handle_unknown="ignore")),
+                                ]
+                            ),
+                            categorical_columns,
+                        ),
+                    ]
+                ),
+            ),
+            ("classifier", LogisticRegression(random_state=RANDOM_SEED, **LOGISTIC_MODEL_PARAMS)),
+        ]
+    )
+
+
+def evaluate_probabilities(
+    probabilities: Any,
     target: pd.Series,
 ) -> Dict[str, float]:
-    probabilities = model.predict_proba(features)[:, 1]
     predictions = (probabilities >= 0.5).astype(int)
     return {
         "roc_auc": float(roc_auc_score(target, probabilities)),
@@ -174,7 +220,7 @@ def evaluate_model(
 def select_model_config(
     train_features: pd.DataFrame,
     train_target: pd.Series,
-) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]], float, List[Dict[str, float]]]:
     inner_train_features, inner_valid_features, inner_train_target, inner_valid_target = train_test_split(
         train_features,
         train_target,
@@ -182,14 +228,18 @@ def select_model_config(
         random_state=RANDOM_SEED,
         stratify=train_target,
     )
+    inner_train_hist_features, inner_valid_hist_features, _, _ = prepare_native_categorical_features(
+        train_features=inner_train_features,
+        test_features=inner_valid_features,
+    )
 
     best_config = DEFAULT_MODEL_CONFIG
     best_score = float("-inf")
     selection_results: List[Dict[str, Any]] = []
     for model_config in MODEL_CONFIGS:
         model = build_model(model_config)
-        model.fit(inner_train_features, inner_train_target)
-        inner_score = float(roc_auc_score(inner_valid_target, model.predict_proba(inner_valid_features)[:, 1]))
+        model.fit(inner_train_hist_features, inner_train_target)
+        inner_score = float(roc_auc_score(inner_valid_target, model.predict_proba(inner_valid_hist_features)[:, 1]))
         selection_results.append(
             {
                 "config": dict(model_config),
@@ -200,13 +250,43 @@ def select_model_config(
             best_score = inner_score
             best_config = model_config
 
-    return dict(best_config), selection_results
+    selected_hist_model = build_model(best_config)
+    selected_hist_model.fit(inner_train_hist_features, inner_train_target)
+    hist_probabilities = selected_hist_model.predict_proba(inner_valid_hist_features)[:, 1]
+
+    logistic_model = build_logistic_model(inner_train_features)
+    logistic_model.fit(inner_train_features, inner_train_target)
+    logistic_probabilities = logistic_model.predict_proba(inner_valid_features)[:, 1]
+
+    best_blend_weight = 1.0
+    best_blend_score = float("-inf")
+    blend_selection_results: List[Dict[str, float]] = []
+    for hist_weight in BLEND_WEIGHTS:
+        blended_probabilities = (hist_weight * hist_probabilities) + (
+            (1.0 - hist_weight) * logistic_probabilities
+        )
+        blended_score = float(roc_auc_score(inner_valid_target, blended_probabilities))
+        blend_selection_results.append(
+            {
+                "hist_weight": hist_weight,
+                "logistic_weight": 1.0 - hist_weight,
+                "inner_roc_auc": blended_score,
+            }
+        )
+        if blended_score > best_blend_score:
+            best_blend_score = blended_score
+            best_blend_weight = hist_weight
+
+    return dict(best_config), selection_results, best_blend_weight, blend_selection_results
 
 
 def build_submission_frame(
-    model: HistGradientBoostingClassifier,
+    hist_model: HistGradientBoostingClassifier,
+    logistic_model: Pipeline,
+    hist_weight: float,
     test_raw_df: pd.DataFrame,
-    test_features: pd.DataFrame,
+    test_hist_features: pd.DataFrame,
+    test_logistic_features: pd.DataFrame,
     sample_submission_df: pd.DataFrame,
 ) -> Tuple[pd.DataFrame, str, List[str]]:
     prediction_column = sample_submission_df.columns[-1]
@@ -218,7 +298,9 @@ def build_submission_frame(
             raise ValueError(f"Submission id column '{column}' is missing from test.csv")
         submission_df[column] = test_raw_df[column].values
 
-    probabilities = model.predict_proba(test_features)[:, 1]
+    hist_probabilities = hist_model.predict_proba(test_hist_features)[:, 1]
+    logistic_probabilities = logistic_model.predict_proba(test_logistic_features)[:, 1]
+    probabilities = (hist_weight * hist_probabilities) + ((1.0 - hist_weight) * logistic_probabilities)
     submission_df[prediction_column] = probabilities
     return submission_df, prediction_column, submission_id_columns
 
@@ -233,10 +315,6 @@ def run_model_iteration(
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     feature_frame = build_feature_frame(train_df, id_columns=id_columns, target_column=target_column)
     test_feature_frame = build_feature_frame(test_df, id_columns=id_columns)
-    feature_frame, test_feature_frame, categorical_columns, numeric_columns = prepare_native_categorical_features(
-        train_features=feature_frame,
-        test_features=test_feature_frame,
-    )
 
     train_features, valid_features, train_target, valid_target = train_test_split(
         feature_frame,
@@ -245,15 +323,33 @@ def run_model_iteration(
         random_state=RANDOM_SEED,
         stratify=encoded_target,
     )
-
-    selected_model_config, selection_results = select_model_config(train_features, train_target)
-    model = build_model(selected_model_config)
-    model.fit(train_features, train_target)
-    metrics = evaluate_model(model, valid_features, valid_target)
-    submission_df, prediction_column, submission_id_columns = build_submission_frame(
-        model=model,
-        test_raw_df=test_df,
+    train_hist_features, valid_hist_features, categorical_columns, numeric_columns = prepare_native_categorical_features(
+        train_features=train_features,
+        test_features=valid_features,
+    )
+    _, test_hist_feature_frame, _, _ = prepare_native_categorical_features(
+        train_features=train_features,
         test_features=test_feature_frame,
+    )
+
+    selected_model_config, selection_results, hist_weight, blend_selection_results = select_model_config(
+        train_features, train_target
+    )
+    hist_model = build_model(selected_model_config)
+    hist_model.fit(train_hist_features, train_target)
+    logistic_model = build_logistic_model(train_features)
+    logistic_model.fit(train_features, train_target)
+    hist_probabilities = hist_model.predict_proba(valid_hist_features)[:, 1]
+    logistic_probabilities = logistic_model.predict_proba(valid_features)[:, 1]
+    blended_probabilities = (hist_weight * hist_probabilities) + ((1.0 - hist_weight) * logistic_probabilities)
+    metrics = evaluate_probabilities(blended_probabilities, valid_target)
+    submission_df, prediction_column, submission_id_columns = build_submission_frame(
+        hist_model=hist_model,
+        logistic_model=logistic_model,
+        hist_weight=hist_weight,
+        test_raw_df=test_df,
+        test_hist_features=test_hist_feature_frame,
+        test_logistic_features=test_feature_frame,
         sample_submission_df=sample_submission_df,
     )
 
@@ -269,24 +365,38 @@ def run_model_iteration(
             },
             "metrics": metrics,
             "model": {
-                "name": "hist_gradient_boosting",
-                "params": selected_model_config,
+                "name": "hist_gradient_boosting_logistic_blend",
+                "blend": {
+                    "hist_weight": hist_weight,
+                    "logistic_weight": 1.0 - hist_weight,
+                },
+                "hist_gradient_boosting": {
+                    "name": "hist_gradient_boosting",
+                    "params": selected_model_config,
+                },
+                "logistic_regression": {
+                    "name": "logistic_regression",
+                    "params": LOGISTIC_MODEL_PARAMS,
+                },
                 "preprocessing": {
-                    "categorical": "shared pandas categories with native categorical splits",
-                    "numeric": "median_impute",
+                    "categorical": "native categorical splits for hist gb + one_hot for logistic regression",
+                    "numeric": "median_impute for hist gb + median_impute_and_standardize for logistic regression",
                 },
                 "engineered_features": ENGINEERED_FEATURES,
                 "categorical_columns": categorical_columns,
                 "numeric_columns": numeric_columns,
                 "selection": {
-                    "strategy": "single_inner_holdout",
+                    "strategy": "single_inner_holdout_model_and_blend_selection",
                     "validation_size": MODEL_SELECTION_VALIDATION_SIZE,
+                    "blend_candidate_results": blend_selection_results,
                     "candidate_results": selection_results,
                 },
             },
         },
         {
-            "model": model,
+            "hist_model": hist_model,
+            "logistic_model": logistic_model,
+            "hist_weight": hist_weight,
             "submission_df": submission_df,
             "prediction_column": prediction_column,
             "submission_id_columns": submission_id_columns,
