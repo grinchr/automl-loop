@@ -24,11 +24,28 @@ SERVICE_COUNT_COLUMNS = [
     "StreamingTV",
     "StreamingMovies",
 ]
+PROTECTION_COLUMNS = [
+    "OnlineSecurity",
+    "OnlineBackup",
+    "DeviceProtection",
+    "TechSupport",
+]
+STREAMING_COLUMNS = [
+    "StreamingTV",
+    "StreamingMovies",
+]
 ENGINEERED_FEATURES = [
     "service_yes_count",
+    "protection_yes_count",
+    "streaming_yes_count",
     "avg_monthly_charge",
     "charge_delta",
+    "contract_payment_combo",
+    "tenure_band",
+    "monthly_charge_band",
+    "internet_security_gap",
     "is_month_to_month_fiber",
+    "autopay_paperless_combo",
 ]
 HIST_GRADIENT_BOOSTING_SEARCH_PRESETS = [
     {
@@ -124,12 +141,47 @@ def add_engineered_features(feature_frame: pd.DataFrame) -> pd.DataFrame:
     engineered_frame["service_yes_count"] = sum(
         (engineered_frame[column].astype("string") == "Yes").astype(int) for column in SERVICE_COUNT_COLUMNS
     )
+    engineered_frame["protection_yes_count"] = sum(
+        (engineered_frame[column].astype("string") == "Yes").astype(int) for column in PROTECTION_COLUMNS
+    )
+    engineered_frame["streaming_yes_count"] = sum(
+        (engineered_frame[column].astype("string") == "Yes").astype(int) for column in STREAMING_COLUMNS
+    )
     engineered_frame["avg_monthly_charge"] = engineered_frame["TotalCharges"] / engineered_frame["tenure"].clip(lower=1)
     engineered_frame["charge_delta"] = engineered_frame["MonthlyCharges"] - engineered_frame["avg_monthly_charge"]
+    engineered_frame["contract_payment_combo"] = (
+        engineered_frame["Contract"].astype("string") + "__" + engineered_frame["PaymentMethod"].astype("string")
+    )
+    engineered_frame["tenure_band"] = pd.cut(
+        engineered_frame["tenure"],
+        bins=[-1, 1, 6, 12, 24, 48, 72],
+        labels=["0_1", "2_6", "7_12", "13_24", "25_48", "49_plus"],
+    ).astype("string")
+    engineered_frame["monthly_charge_band"] = pd.cut(
+        engineered_frame["MonthlyCharges"],
+        bins=[-1, 35, 70, 90, 200],
+        labels=["low", "mid", "high", "very_high"],
+    ).astype("string")
+    engineered_frame["internet_security_gap"] = (
+        (engineered_frame["InternetService"].astype("string") == "Fiber optic")
+        & (engineered_frame["OnlineSecurity"].astype("string") != "Yes")
+    ).astype(int)
     engineered_frame["is_month_to_month_fiber"] = (
         (engineered_frame["Contract"].astype("string") == "Month-to-month")
         & (engineered_frame["InternetService"].astype("string") == "Fiber optic")
     ).astype(int)
+    engineered_frame["autopay_paperless_combo"] = (
+        engineered_frame["PaperlessBilling"].astype("string")
+        + "__"
+        + engineered_frame["PaymentMethod"].replace(
+            {
+                "Bank transfer (automatic)": "automatic",
+                "Credit card (automatic)": "automatic",
+                "Electronic check": "manual",
+                "Mailed check": "manual",
+            }
+        ).astype("string")
+    )
     return engineered_frame
 
 
