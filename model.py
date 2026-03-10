@@ -61,6 +61,32 @@ CATBOOST_SEARCH_PRESETS = [
         },
     },
     {
+        "name": "catboost_weighted_depth6",
+        "family": "catboost",
+        "params": {
+            "auto_class_weights": "Balanced",
+            "depth": 6,
+            "iterations": 1100,
+            "learning_rate": 0.04,
+            "l2_leaf_reg": 7.0,
+            "random_strength": 1.0,
+            "subsample": 0.85,
+        },
+    },
+    {
+        "name": "catboost_weighted_depth7",
+        "family": "catboost",
+        "params": {
+            "auto_class_weights": "Balanced",
+            "depth": 7,
+            "iterations": 1400,
+            "learning_rate": 0.03,
+            "l2_leaf_reg": 9.0,
+            "random_strength": 0.5,
+            "subsample": 0.8,
+        },
+    },
+    {
         "name": "catboost_deeper_depth8",
         "family": "catboost",
         "params": {
@@ -69,6 +95,19 @@ CATBOOST_SEARCH_PRESETS = [
             "learning_rate": 0.03,
             "l2_leaf_reg": 8.0,
             "subsample": 0.8,
+        },
+    },
+    {
+        "name": "catboost_bayesian_depth7",
+        "family": "catboost",
+        "params": {
+            "bagging_temperature": 0.75,
+            "bootstrap_type": "Bayesian",
+            "depth": 7,
+            "iterations": 1300,
+            "learning_rate": 0.03,
+            "l2_leaf_reg": 7.0,
+            "random_strength": 1.0,
         },
     },
     {
@@ -189,16 +228,17 @@ def prepare_catboost_features(
 
 
 def build_catboost_model(params: Dict[str, Any]) -> CatBoostClassifier:
-    return CatBoostClassifier(
-        allow_writing_files=False,
-        bootstrap_type="Bernoulli",
-        eval_metric="AUC",
-        loss_function="Logloss",
-        random_state=RANDOM_SEED,
-        thread_count=-1,
-        verbose=False,
-        **params,
-    )
+    model_params = {
+        "allow_writing_files": False,
+        "bootstrap_type": "Bernoulli",
+        "eval_metric": "AUC",
+        "loss_function": "Logloss",
+        "random_state": RANDOM_SEED,
+        "thread_count": -1,
+        "verbose": False,
+    }
+    model_params.update(params)
+    return CatBoostClassifier(**model_params)
 
 
 def evaluate_probabilities(probabilities: Sequence[float], target: pd.Series) -> Dict[str, float]:
