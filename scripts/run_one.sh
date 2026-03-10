@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 NOTES="${*:-baseline logistic regression}"
+EXPERIMENT_TIMEOUT_SECONDS="${EXPERIMENT_TIMEOUT_SECONDS:-1800}"
 PLAN_COMPETITION="$(
   python3 - <<'PY'
 import json
@@ -162,15 +163,54 @@ checkpoint_dirty_tree_if_needed() {
   echo "Checkpoint commit: $checkpoint_commit"
 }
 
+sync_environment() {
+  echo "Syncing environment"
+  UV_CACHE_DIR="$UV_CACHE_DIR" uv sync --frozen >/dev/null
+}
+
+run_experiment_with_timeout() {
+  python3 - "$EXPERIMENT_TIMEOUT_SECONDS" "$UV_CACHE_DIR" "$NOTES" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+
+timeout_seconds = int(sys.argv[1])
+uv_cache_dir = sys.argv[2]
+notes = sys.argv[3]
+
+env = dict(os.environ)
+env["UV_CACHE_DIR"] = uv_cache_dir
+
+process = subprocess.Popen(
+    ["uv", "run", "python", "experiment.py", "--notes", notes],
+    env=env,
+    preexec_fn=os.setsid,
+)
+
+try:
+    raise SystemExit(process.wait(timeout=timeout_seconds))
+except subprocess.TimeoutExpired:
+    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        raise SystemExit(process.wait(timeout=10))
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        raise SystemExit(124)
+PY
+}
+
 if [[ -n "$COMPETITION" ]]; then
   echo "Kaggle competition: $COMPETITION"
 else
   echo "Kaggle competition: <not configured>"
 fi
 echo "Experiment notes: $NOTES"
+echo "Experiment timeout: ${EXPERIMENT_TIMEOUT_SECONDS}s"
 
 bootstrap_repo_if_needed
 checkpoint_dirty_tree_if_needed
+sync_environment
 
 START_COMMIT="$(git rev-parse --short HEAD)"
 TEMP_COMMIT_MESSAGE="experiment: $NOTES [running]"
@@ -181,13 +221,18 @@ EXPERIMENT_COMMIT="$(git rev-parse --short HEAD)"
 echo "Experiment commit: $EXPERIMENT_COMMIT"
 
 set +e
-UV_CACHE_DIR="$UV_CACHE_DIR" uv run python experiment.py --notes "$NOTES"
+run_experiment_with_timeout
 RUN_EXIT_CODE=$?
 set -e
 
 if [[ $RUN_EXIT_CODE -ne 0 ]]; then
-  echo "Experiment crashed, resetting to $START_COMMIT"
+  if [[ $RUN_EXIT_CODE -eq 124 ]]; then
+    echo "Experiment timed out after ${EXPERIMENT_TIMEOUT_SECONDS}s, resetting to $START_COMMIT"
+  else
+    echo "Experiment crashed, resetting to $START_COMMIT"
+  fi
   git reset --hard "$START_COMMIT" >/dev/null
+  sync_environment
   update_git_decision_in_state "discard" "$START_COMMIT"
   exit "$RUN_EXIT_CODE"
 fi
@@ -203,6 +248,7 @@ if [[ "$IMPROVED_BEST" == "true" ]]; then
   echo "Kept commit: $KEPT_COMMIT"
 else
   git reset --hard "$START_COMMIT" >/dev/null
+  sync_environment
   update_git_decision_in_state "discard" "$START_COMMIT"
   echo "Discarded experiment commit: $EXPERIMENT_COMMIT"
   echo "Reverted to commit: $START_COMMIT"

@@ -11,6 +11,7 @@ Read these files first:
 - `README.md`
 - `experiment.py`
 - `model.py`
+- `state/data_profile.json`
 - `state/current_plan.json`
 - `state/history.json`
 - `state/last_result.json`
@@ -22,16 +23,22 @@ Kaggle submission settings live in `state/current_plan.json`.
 
 Maximize score.
 
-The primary inner-loop objective is the local validation metric in `state/last_result.json`.
-If Kaggle is configured and the local result is a new best, submit and record the public score as the outer-loop check.
+The primary inner-loop objective is the local score in `state/last_result.json`.
+This should now be a leakage-free scored metric:
 
-If Kaggle is configured, the run should submit the current model and record the public leaderboard score only when the local result is a new best.
+- `selection_method = cv` means mean outer-fold ROC AUC
+- `selection_method = holdout` means a scored holdout never used for early stopping
+
+If Kaggle is configured and the local result is a new best beyond `improvement_epsilon`, submit and record the public score as the outer-loop check.
+
+If Kaggle is configured, the run should submit the current model and record the public leaderboard score only when the local result is a meaningful new best.
 
 For this first version:
 
 - prefer high-expected-value changes over tiny cosmetic tweaks
 - keep normal score-bearing changes inside `model.py`
 - treat `experiment.py` as stable harness code unless the harness itself is broken
+- read `state/data_profile.json` before changing features or preprocessing
 - do not add EDA systems, sub-agents, branching search, artifact registries, or large abstractions
 - do not add Kaggle submission automation unless it is trivial and clearly needed
 - adding a package is allowed if it is justified by the experiment
@@ -45,10 +52,16 @@ For this first version:
 One Codex session must do exactly one scored iteration:
 
 1. Inspect the current best result and recent history.
-2. Choose one promising score-improvement direction.
-3. Make the code changes needed for that direction, normally in `model.py`.
-4. Run exactly one scored iteration through `./scripts/run_one.sh`.
-5. Read the updated state files and stop.
+2. Choose exactly one change type for the run:
+   - feature engineering
+   - model family
+   - regularization / hyperparameters
+   - threshold / calibration only if the scoring path actually uses it
+3. Avoid repeating a weak direction from recent history unless the setup changed materially.
+4. Prefer a higher-EV move over a tiny parameter nudge when the current history is flat.
+5. Make the code changes needed for that direction, normally in `model.py`.
+6. Run exactly one scored iteration through `./scripts/run_one.sh`.
+7. Read the updated state files and stop.
 
 Use the existing interface:
 
@@ -99,7 +112,9 @@ Use them to understand:
 - the iteration number
 - the notes for the run
 - the primary metric and whether it improved
+- the scoring method, fold mean/std, and per-fold scores
 - any Kaggle submission id and public score
+- the local/public correlation snapshot if Kaggle history exists
 - the current best result
 - whether the git-backed harness kept or discarded the revision
 
