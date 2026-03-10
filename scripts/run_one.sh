@@ -119,6 +119,9 @@ def update_result(payload):
     git_info = payload.setdefault("git", {})
     git_info["kept_commit"] = kept_commit
     git_info["kept"] = decision == "keep"
+    if decision == "keep":
+        git_info["commit"] = kept_commit
+        git_info["dirty"] = False
     return payload
 
 last_result_path = Path("state/last_result.json")
