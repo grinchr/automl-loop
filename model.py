@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import HistGradientBoostingClassifier
+from catboost import CatBoostClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
 from sklearn.model_selection import StratifiedKFold, train_test_split
@@ -14,6 +14,7 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 RANDOM_SEED = 42
 OUTER_CV_SPLITS = 5
 SCORED_HOLDOUT_SIZE = 0.2
+INNER_EVAL_SIZE = 0.1
 SERVICE_COUNT_COLUMNS = [
     "PhoneService",
     "MultipleLines",
@@ -47,79 +48,42 @@ ENGINEERED_FEATURES = [
     "is_month_to_month_fiber",
     "autopay_paperless_combo",
 ]
-HIST_GRADIENT_BOOSTING_SEARCH_PRESETS = [
+CATBOOST_SEARCH_PRESETS = [
     {
-        "name": "hist_gb_baseline",
-        "family": "hist_gradient_boosting",
+        "name": "catboost_balanced_depth6",
+        "family": "catboost",
         "params": {
-            "early_stopping": True,
-            "l2_regularization": 1.0,
+            "depth": 6,
+            "iterations": 900,
             "learning_rate": 0.05,
-            "max_iter": 300,
-            "max_leaf_nodes": 63,
-            "min_samples_leaf": 100,
-            "n_iter_no_change": 20,
-            "validation_fraction": 0.1,
+            "l2_leaf_reg": 6.0,
+            "subsample": 0.8,
         },
     },
     {
-        "name": "hist_gb_wide",
-        "family": "hist_gradient_boosting",
+        "name": "catboost_deeper_depth8",
+        "family": "catboost",
         "params": {
-            "early_stopping": True,
-            "l2_regularization": 0.0,
+            "depth": 8,
+            "iterations": 1200,
             "learning_rate": 0.03,
-            "max_iter": 500,
-            "max_leaf_nodes": 127,
-            "min_samples_leaf": 60,
-            "n_iter_no_change": 30,
-            "validation_fraction": 0.1,
+            "l2_leaf_reg": 8.0,
+            "subsample": 0.8,
         },
     },
     {
-        "name": "hist_gb_mid",
-        "family": "hist_gradient_boosting",
+        "name": "catboost_fast_depth5",
+        "family": "catboost",
         "params": {
-            "early_stopping": True,
-            "l2_regularization": 0.1,
-            "learning_rate": 0.04,
-            "max_iter": 450,
-            "max_leaf_nodes": 95,
-            "min_samples_leaf": 80,
-            "n_iter_no_change": 25,
-            "validation_fraction": 0.1,
-        },
-    },
-    {
-        "name": "hist_gb_fast",
-        "family": "hist_gradient_boosting",
-        "params": {
-            "early_stopping": True,
-            "l2_regularization": 0.0,
-            "learning_rate": 0.06,
-            "max_iter": 350,
-            "max_leaf_nodes": 95,
-            "min_samples_leaf": 50,
-            "n_iter_no_change": 20,
-            "validation_fraction": 0.1,
-        },
-    },
-    {
-        "name": "hist_gb_low_leaf",
-        "family": "hist_gradient_boosting",
-        "params": {
-            "early_stopping": True,
-            "l2_regularization": 0.0,
-            "learning_rate": 0.04,
-            "max_iter": 600,
-            "max_leaf_nodes": 63,
-            "min_samples_leaf": 20,
-            "n_iter_no_change": 30,
-            "validation_fraction": 0.1,
+            "depth": 5,
+            "iterations": 700,
+            "learning_rate": 0.07,
+            "l2_leaf_reg": 4.0,
+            "subsample": 0.9,
         },
     },
 ]
-SEARCH_CANDIDATES = HIST_GRADIENT_BOOSTING_SEARCH_PRESETS
+SEARCH_CANDIDATES = CATBOOST_SEARCH_PRESETS
 
 
 def build_feature_frame(
@@ -200,12 +164,12 @@ def infer_native_categorical_columns(feature_frame: pd.DataFrame) -> List[str]:
     return categorical_columns
 
 
-def prepare_native_categorical_features(
+def prepare_catboost_features(
     train_features: pd.DataFrame,
-    other_features: pd.DataFrame,
-) -> Tuple[pd.DataFrame, pd.DataFrame, List[str], List[str]]:
+    *other_feature_frames: pd.DataFrame,
+) -> Tuple[pd.DataFrame, List[pd.DataFrame], List[str], List[str]]:
     prepared_train = train_features.copy()
-    prepared_other = other_features.copy()
+    prepared_others = [other_features.copy() for other_features in other_feature_frames]
 
     categorical_columns = infer_native_categorical_columns(prepared_train)
     numeric_columns = [column for column in prepared_train.columns if column not in categorical_columns]
@@ -213,22 +177,26 @@ def prepare_native_categorical_features(
     if numeric_columns:
         imputer = SimpleImputer(strategy="median")
         prepared_train[numeric_columns] = imputer.fit_transform(prepared_train[numeric_columns])
-        prepared_other[numeric_columns] = imputer.transform(prepared_other[numeric_columns])
+        for prepared_other in prepared_others:
+            prepared_other[numeric_columns] = imputer.transform(prepared_other[numeric_columns])
 
     for column in categorical_columns:
-        train_values = prepared_train[column].astype("string").fillna("__missing__")
-        other_values = prepared_other[column].astype("string").fillna("__missing__")
-        categories = sorted(set(train_values.tolist()) | set(other_values.tolist()))
-        prepared_train[column] = pd.Categorical(train_values, categories=categories)
-        prepared_other[column] = pd.Categorical(other_values, categories=categories)
+        prepared_train[column] = prepared_train[column].astype("string").fillna("__missing__").astype(str)
+        for prepared_other in prepared_others:
+            prepared_other[column] = prepared_other[column].astype("string").fillna("__missing__").astype(str)
 
-    return prepared_train, prepared_other, categorical_columns, numeric_columns
+    return prepared_train, prepared_others, categorical_columns, numeric_columns
 
 
-def build_hist_gradient_boosting_model(params: Dict[str, Any]) -> HistGradientBoostingClassifier:
-    return HistGradientBoostingClassifier(
-        categorical_features="from_dtype",
+def build_catboost_model(params: Dict[str, Any]) -> CatBoostClassifier:
+    return CatBoostClassifier(
+        allow_writing_files=False,
+        bootstrap_type="Bernoulli",
+        eval_metric="AUC",
+        loss_function="Logloss",
         random_state=RANDOM_SEED,
+        thread_count=-1,
+        verbose=False,
         **params,
     )
 
@@ -297,10 +265,21 @@ def select_best_candidate(candidate_summaries: List[Dict[str, Any]]) -> Dict[str
 def conservative_iteration_count(best_iteration_counts: List[int], params: Dict[str, Any]) -> int:
     if best_iteration_counts:
         return int(max(1, round(float(np.median(best_iteration_counts)))))
-    return int(params["max_iter"])
+    return int(params.get("iterations", params.get("max_iter", 1)))
 
 
-def evaluate_hist_gradient_boosting_candidate_cv(
+def catboost_categorical_feature_indices(feature_frame: pd.DataFrame, categorical_columns: List[str]) -> List[int]:
+    return [feature_frame.columns.get_loc(column) for column in categorical_columns]
+
+
+def best_iteration_from_model(model: CatBoostClassifier, params: Dict[str, Any]) -> int:
+    best_iteration = int(model.get_best_iteration())
+    if best_iteration >= 0:
+        return best_iteration + 1
+    return int(params["iterations"])
+
+
+def evaluate_catboost_candidate_cv(
     candidate: Dict[str, Any],
     feature_frame: pd.DataFrame,
     encoded_target: pd.Series,
@@ -316,16 +295,37 @@ def evaluate_hist_gradient_boosting_candidate_cv(
         train_target = encoded_target.iloc[train_indices].reset_index(drop=True)
         valid_target = encoded_target.iloc[valid_indices].reset_index(drop=True)
 
-        prepared_train, prepared_valid, categorical_columns, numeric_columns = prepare_native_categorical_features(
-            train_features=train_features,
-            other_features=valid_features,
+        inner_train_features, inner_eval_features, inner_train_target, inner_eval_target = train_test_split(
+            train_features,
+            train_target,
+            test_size=INNER_EVAL_SIZE,
+            random_state=RANDOM_SEED + fold_number,
+            stratify=train_target,
         )
+        inner_train_features = inner_train_features.reset_index(drop=True)
+        inner_eval_features = inner_eval_features.reset_index(drop=True)
+        inner_train_target = inner_train_target.reset_index(drop=True)
+        inner_eval_target = inner_eval_target.reset_index(drop=True)
 
-        model = build_hist_gradient_boosting_model(candidate["params"])
-        model.fit(prepared_train, train_target)
+        prepared_inner_train, prepared_frames, categorical_columns, numeric_columns = prepare_catboost_features(
+            inner_train_features,
+            inner_eval_features,
+            valid_features,
+        )
+        prepared_inner_eval, prepared_valid = prepared_frames
+        categorical_feature_indices = catboost_categorical_feature_indices(prepared_inner_train, categorical_columns)
+
+        model = build_catboost_model(candidate["params"])
+        model.fit(
+            prepared_inner_train,
+            inner_train_target,
+            cat_features=categorical_feature_indices,
+            eval_set=(prepared_inner_eval, inner_eval_target),
+            use_best_model=True,
+        )
         valid_probabilities = model.predict_proba(prepared_valid)[:, 1]
 
-        best_iteration_count = int(model.n_iter_)
+        best_iteration_count = best_iteration_from_model(model, candidate["params"])
         best_iteration_counts.append(best_iteration_count)
 
         if feature_metadata is None:
@@ -333,7 +333,7 @@ def evaluate_hist_gradient_boosting_candidate_cv(
                 "categorical_columns": categorical_columns,
                 "numeric_columns": numeric_columns,
                 "preprocessing": {
-                    "categorical": "shared_pandas_categories_with_native_categorical_splits",
+                    "categorical": "string_fill_missing_for_catboost_native_categories",
                     "numeric": "median_impute",
                 },
             }
@@ -365,7 +365,7 @@ def evaluate_search_candidates_cv(
 ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
     outer_splits = build_outer_cv_splits(encoded_target)
     candidate_summaries = [
-        evaluate_hist_gradient_boosting_candidate_cv(candidate, feature_frame, encoded_target, outer_splits)
+        evaluate_catboost_candidate_cv(candidate, feature_frame, encoded_target, outer_splits)
         for candidate in SEARCH_CANDIDATES
     ]
     best_candidate = select_best_candidate(candidate_summaries)
@@ -390,17 +390,40 @@ def evaluate_search_candidates_holdout(
 
     candidate_summaries: List[Dict[str, Any]] = []
     for candidate in SEARCH_CANDIDATES:
-        prepared_search, prepared_scored, categorical_columns, numeric_columns = prepare_native_categorical_features(
-            train_features=search_features,
-            other_features=scored_features,
+        inner_search_features, inner_eval_features, inner_search_target, inner_eval_target = train_test_split(
+            search_features,
+            search_target,
+            test_size=INNER_EVAL_SIZE,
+            random_state=RANDOM_SEED,
+            stratify=search_target,
         )
-        model = build_hist_gradient_boosting_model(candidate["params"])
-        model.fit(prepared_search, search_target)
+        inner_search_features = inner_search_features.reset_index(drop=True)
+        inner_eval_features = inner_eval_features.reset_index(drop=True)
+        inner_search_target = inner_search_target.reset_index(drop=True)
+        inner_eval_target = inner_eval_target.reset_index(drop=True)
+
+        prepared_search, prepared_frames, categorical_columns, numeric_columns = prepare_catboost_features(
+            inner_search_features,
+            inner_eval_features,
+            scored_features,
+        )
+        prepared_eval, prepared_scored = prepared_frames
+        categorical_feature_indices = catboost_categorical_feature_indices(prepared_search, categorical_columns)
+
+        model = build_catboost_model(candidate["params"])
+        model.fit(
+            prepared_search,
+            inner_search_target,
+            cat_features=categorical_feature_indices,
+            eval_set=(prepared_eval, inner_eval_target),
+            use_best_model=True,
+        )
         probabilities = model.predict_proba(prepared_scored)[:, 1]
+        best_iteration_count = best_iteration_from_model(model, candidate["params"])
         fold_metrics = evaluate_probabilities(probabilities, scored_target)
         fold_metrics.update(
             {
-                "best_iteration": int(model.n_iter_) - 1,
+                "best_iteration": best_iteration_count - 1,
                 "fold": 1,
                 "scored_rows": int(len(scored_features)),
                 "train_rows": int(len(search_features)),
@@ -415,13 +438,13 @@ def evaluate_search_candidates_holdout(
                     "categorical_columns": categorical_columns,
                     "numeric_columns": numeric_columns,
                     "preprocessing": {
-                        "categorical": "shared_pandas_categories_with_native_categorical_splits",
+                        "categorical": "string_fill_missing_for_catboost_native_categories",
                         "numeric": "median_impute",
                     },
                 },
                 {
-                    "conservative_iteration_count": int(model.n_iter_),
-                    "fold_best_iteration_counts": [int(model.n_iter_)],
+                    "conservative_iteration_count": best_iteration_count,
+                    "fold_best_iteration_counts": [best_iteration_count],
                 },
             )
         )
@@ -466,24 +489,25 @@ def train_submission_model(
     encoded_target: pd.Series,
     test_feature_frame: pd.DataFrame,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    prepared_train, prepared_test, categorical_columns, _ = prepare_native_categorical_features(
-        train_features=feature_frame,
-        other_features=test_feature_frame,
+    prepared_train, prepared_frames, categorical_columns, _ = prepare_catboost_features(
+        feature_frame,
+        test_feature_frame,
     )
+    prepared_test = prepared_frames[0]
+    categorical_feature_indices = catboost_categorical_feature_indices(prepared_train, categorical_columns)
     submission_params = dict(selected_candidate["params"])
-    submission_params["max_iter"] = conservative_iteration_count(
+    submission_params["iterations"] = conservative_iteration_count(
         selected_candidate["selection_details"].get("fold_best_iteration_counts", []),
         submission_params,
     )
-    submission_params["early_stopping"] = False
-    model = build_hist_gradient_boosting_model(submission_params)
-    model.fit(prepared_train, encoded_target)
+    model = build_catboost_model(submission_params)
+    model.fit(prepared_train, encoded_target, cat_features=categorical_feature_indices)
     probabilities = model.predict_proba(prepared_test)[:, 1]
     return probabilities, {
-        "family": "hist_gradient_boosting",
+        "family": "catboost",
         "name": selected_candidate["name"],
         "retrain_rows": int(len(feature_frame)),
-        "submission_iteration_count": int(submission_params["max_iter"]),
+        "submission_iteration_count": int(submission_params["iterations"]),
         "submission_preprocessing": {
             "categorical_columns": categorical_columns,
         },
