@@ -4,12 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COUNT="${1:-}"
 CODEX_BIN="${CODEX_BIN:-codex}"
-PROMPT="Read program.md and follow it exactly. Perform exactly one experiment, update state/, and then stop."
+PROMPT="Read program.md and follow it exactly. Improve score by making one code revision, run exactly one scored iteration through ./scripts/run_one.sh, update state/, and then stop."
+UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv-cache}"
 
 run_once() {
-  "$CODEX_BIN" exec \
+  UV_CACHE_DIR="$UV_CACHE_DIR" "$CODEX_BIN" exec \
     --cd "$ROOT_DIR" \
-    --full-auto \
+    --sandbox danger-full-access \
     --skip-git-repo-check \
     "$PROMPT"
 }

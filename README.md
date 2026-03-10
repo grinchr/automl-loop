@@ -129,4 +129,6 @@ Run indefinitely:
 ./scripts/loop.sh
 ```
 
-Each Codex session reads the repo state, performs exactly one experiment, updates `state/`, and exits.
+Each Codex session reads the repo state, makes one score-focused code revision, runs exactly one iteration through `./scripts/run_one.sh`, updates `state/`, and exits.
+
+`scripts/loop.sh` launches nested Codex sessions with local repo write access so the git-backed keep/discard workflow in `scripts/run_one.sh` can modify `.git`.

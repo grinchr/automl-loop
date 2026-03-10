@@ -1,8 +1,8 @@
 # automl-loop program
 
-This repository runs a minimal autonomous experiment loop for a Kaggle-style tabular ML competition.
+This repository runs a minimal autonomous score-improvement loop for a Kaggle-style tabular ML competition.
 
-Your job in each Codex session is to perform exactly one experiment and then stop.
+Your job in each Codex session is to produce exactly one scored code revision and then stop.
 
 ## Scope
 
@@ -19,37 +19,45 @@ Kaggle submission settings live in `state/current_plan.json`.
 
 ## Goal
 
-Improve the primary local validation metric while keeping the project simple and stable.
+Maximize score.
+
+The primary inner-loop objective is the local validation metric in `state/last_result.json`.
+If Kaggle is configured and the local result is a new best, submit and record the public score as the outer-loop check.
 
 If Kaggle is configured, the run should submit the current model and record the public leaderboard score only when the local result is a new best.
 
 For this first version:
 
-- prefer small, understandable edits
+- prefer high-expected-value changes over tiny cosmetic tweaks
 - keep the code in one main experiment entrypoint
 - do not add EDA systems, sub-agents, branching search, artifact registries, or large abstractions
 - do not add Kaggle submission automation unless it is trivial and clearly needed
 - adding a package is allowed if it is justified by the experiment
 - package additions follow the same rule as code changes: keep them only if the experiment improves, otherwise discard them
 - retraining from scratch each experiment is fine
+- bounded hyperparameter search inside one run is allowed if it stays simple and ends with one final scored model revision
+- changing model family, preprocessing, feature handling, and dependencies is allowed if it has a reasonable chance to improve score
 
-## Experiment rules
+## Run rules
 
-One Codex session must do exactly one of these:
+One Codex session must do exactly one scored iteration:
 
-1. Run the baseline unchanged if no experiment has been recorded yet.
-2. Make one small experiment change, run it once, record the result, then stop.
+1. Inspect the current best result and recent history.
+2. Choose one promising score-improvement direction.
+3. Make the code changes needed for that direction.
+4. Run exactly one scored iteration through `./scripts/run_one.sh`.
+5. Read the updated state files and stop.
 
 Use the existing interface:
 
 ```bash
-./scripts/run_one.sh "short description of this experiment"
+./scripts/run_one.sh "short description of this score revision"
 ```
 
 Or:
 
 ```bash
-uv run python experiment.py --notes "short description of this experiment"
+uv run python experiment.py --notes "short description of this score revision"
 ```
 
 If the Kaggle competition name is missing, update `state/current_plan.json` or pass `--competition`.
@@ -63,7 +71,7 @@ If the Kaggle competition name is missing, update `state/current_plan.json` or p
 - commit message format: `<notes> | roc_auc=<score>`
 - use `./scripts/run_one.sh` even when adding or removing dependencies so the package change is kept or discarded together with the experiment
 
-Avoid bypassing `./scripts/run_one.sh` for normal experiments. Running `experiment.py` directly is only for debugging the experiment harness itself.
+Avoid bypassing `./scripts/run_one.sh` for normal iterations. Running `experiment.py` directly is only for debugging the experiment harness itself.
 
 ## Constraints
 
@@ -72,7 +80,8 @@ Avoid bypassing `./scripts/run_one.sh` for normal experiments. Running `experime
 - Keep the Kaggle submission path compatible with `submission.csv` and the existing state fields.
 - Prefer editing `experiment.py` over creating new modules unless the file becomes genuinely hard to read.
 - Do not rely on chat history. The repo state is the source of truth.
-- Stop after one experiment. Do not start a second run in the same Codex session.
+- Stop after one scored iteration. Do not start a second run in the same Codex session.
+- Do not get stuck doing only micro-hyperparameter nudges if a stronger model or preprocessing change is more promising.
 
 ## What to inspect after a run
 
@@ -83,11 +92,12 @@ Read:
 
 Use them to understand:
 
-- the experiment number
+- the iteration number
 - the notes for the run
 - the primary metric and whether it improved
 - any Kaggle submission id and public score
 - the current best result
+- whether the git-backed harness kept or discarded the revision
 
 ## Simplicity bar
 
