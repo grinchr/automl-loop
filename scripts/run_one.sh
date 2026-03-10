@@ -24,6 +24,10 @@ has_head_commit() {
   git rev-parse --verify HEAD >/dev/null 2>&1
 }
 
+has_tracked_changes() {
+  ! git diff --quiet
+}
+
 bootstrap_repo_if_needed() {
   if has_head_commit; then
     return
@@ -46,6 +50,28 @@ create_experiment_commit() {
   else
     git commit -m "$temp_message" >/dev/null
   fi
+}
+
+build_checkpoint_message() {
+  python3 - <<'PY'
+import json
+from pathlib import Path
+
+path = Path("state/last_result.json")
+if not path.exists():
+    print("checkpoint current working tree")
+    raise SystemExit(0)
+
+payload = json.loads(path.read_text())
+notes = payload.get("notes") or "checkpoint current working tree"
+score = payload.get("local_score")
+improved = payload.get("comparison", {}).get("improved_best")
+
+if improved and score is not None:
+    print(f"{notes} | roc_auc={score}")
+else:
+    print(f"checkpoint: {notes}")
+PY
 }
 
 read_result_field() {
@@ -117,6 +143,22 @@ if plan_path.exists():
 PY
 }
 
+checkpoint_dirty_tree_if_needed() {
+  if ! has_tracked_changes; then
+    return
+  fi
+
+  local checkpoint_message
+  local checkpoint_commit
+
+  checkpoint_message="$(build_checkpoint_message)"
+  echo "Checkpointing dirty working tree"
+  create_experiment_commit "$checkpoint_message"
+  checkpoint_commit="$(git rev-parse --short HEAD)"
+  update_git_decision_in_state "keep" "$checkpoint_commit"
+  echo "Checkpoint commit: $checkpoint_commit"
+}
+
 if [[ -n "$COMPETITION" ]]; then
   echo "Kaggle competition: $COMPETITION"
 else
@@ -125,6 +167,7 @@ fi
 echo "Experiment notes: $NOTES"
 
 bootstrap_repo_if_needed
+checkpoint_dirty_tree_if_needed
 
 START_COMMIT="$(git rev-parse --short HEAD)"
 TEMP_COMMIT_MESSAGE="experiment: $NOTES [running]"

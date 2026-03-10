@@ -29,6 +29,8 @@ For this first version:
 - keep the code in one main experiment entrypoint
 - do not add EDA systems, sub-agents, branching search, artifact registries, or large abstractions
 - do not add Kaggle submission automation unless it is trivial and clearly needed
+- adding a package is allowed if it is justified by the experiment
+- package additions follow the same rule as code changes: keep them only if the experiment improves, otherwise discard them
 - retraining from scratch each experiment is fine
 
 ## Experiment rules
@@ -55,9 +57,13 @@ If the Kaggle competition name is missing, update `state/current_plan.json` or p
 `./scripts/run_one.sh` is the preferred entrypoint because it handles the git experiment workflow:
 
 - one git commit per experiment
+- if the tree is already dirty, it checkpoints the current source state first so existing winning changes are not lost
 - keep the commit only if the local result is a new best
 - otherwise reset back to the previous kept commit
 - commit message format: `<notes> | roc_auc=<score>`
+- use `./scripts/run_one.sh` even when adding or removing dependencies so the package change is kept or discarded together with the experiment
+
+Avoid bypassing `./scripts/run_one.sh` for normal experiments. Running `experiment.py` directly is only for debugging the experiment harness itself.
 
 ## Constraints
 
