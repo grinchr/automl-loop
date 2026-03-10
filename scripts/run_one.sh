@@ -18,6 +18,7 @@ if path.exists():
 PY
 )"
 COMPETITION="${AUTOML_LOOP_KAGGLE_COMPETITION:-${KAGGLE_COMPETITION:-$PLAN_COMPETITION}}"
+UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv-cache}"
 
 has_head_commit() {
   git rev-parse --verify HEAD >/dev/null 2>&1
@@ -134,7 +135,7 @@ EXPERIMENT_COMMIT="$(git rev-parse --short HEAD)"
 echo "Experiment commit: $EXPERIMENT_COMMIT"
 
 set +e
-uv run python experiment.py --notes "$NOTES"
+UV_CACHE_DIR="$UV_CACHE_DIR" uv run python experiment.py --notes "$NOTES"
 RUN_EXIT_CODE=$?
 set -e
 
