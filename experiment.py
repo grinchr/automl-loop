@@ -30,7 +30,7 @@ PRIMARY_METRIC_NAME = "roc_auc"
 PRIMARY_METRIC_DIRECTION = "maximize"
 DEFAULT_NOTES = "baseline tabular model"
 DEFAULT_SUBMISSION_FILE = "submission.csv"
-DEFAULT_SELECTION_METHOD = "cv"
+DEFAULT_SELECTION_METHOD = "holdout"
 DEFAULT_IMPROVEMENT_EPSILON = 0.0005
 DEFAULT_MIN_RUNS_BEFORE_SUBMIT = 0
 HISTORY_ERROR_LIMIT = 600
@@ -777,6 +777,33 @@ def maybe_submit_to_kaggle(
     return submission_info
 
 
+def emit_result_summary(result: Dict[str, Any]) -> None:
+    primary_metric_name = result.get("primary_metric_name")
+    local_score = result.get("local_score")
+    scoring_method = result.get("scoring_method")
+    kaggle_public_score = result.get("kaggle_public_score")
+    status = result.get("status")
+    experiment_id = result.get("experiment_id")
+
+    summary_lines = [
+        f"experiment_id={experiment_id}",
+        f"status={status}",
+    ]
+    if primary_metric_name and local_score is not None:
+        if scoring_method:
+            summary_lines.append(f"{primary_metric_name}={local_score:.6f} ({scoring_method})")
+        else:
+            summary_lines.append(f"{primary_metric_name}={local_score:.6f}")
+    if kaggle_public_score is not None:
+        summary_lines.append(f"kaggle_public_score={kaggle_public_score}")
+
+    try:
+        print(" | ".join(summary_lines))
+    except OSError:
+        # State files are the source of truth; stdout failure should not flip a successful run to crash.
+        pass
+
+
 def run_experiment(
     args: argparse.Namespace,
     current_plan: Dict[str, Any],
@@ -905,7 +932,7 @@ def main() -> int:
 
         result["finished_at"] = now_iso()
         record_result(args.state_dir, current_plan, history, result)
-        print(json.dumps(result, indent=2, sort_keys=True))
+        emit_result_summary(result)
         return 0
     except Exception as exc:
         error_result = {
@@ -934,7 +961,7 @@ def main() -> int:
             "status": "crash",
         }
         record_result(args.state_dir, current_plan, history, error_result)
-        print(json.dumps(error_result, indent=2, sort_keys=True))
+        emit_result_summary(error_result)
         return 1
 
 

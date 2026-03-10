@@ -6,6 +6,7 @@ COUNT="${1:-}"
 CODEX_BIN="${CODEX_BIN:-codex}"
 PROMPT="Read program.md and follow it exactly. Improve score by making one code revision, run exactly one scored iteration through ./scripts/run_one.sh, update state/, and then stop."
 UV_CACHE_DIR="${UV_CACHE_DIR:-/tmp/uv-cache}"
+CODEX_SESSION_TIMEOUT_SECONDS="${CODEX_SESSION_TIMEOUT_SECONDS:-1200}"
 LOG_DIR="$ROOT_DIR/state/logs"
 
 mkdir -p "$LOG_DIR"
@@ -22,6 +23,26 @@ if not path.exists():
 
 payload = json.loads(path.read_text())
 print(payload.get("next_experiment_id", ""))
+PY
+}
+
+did_record_expected_experiment() {
+  local expected_id="$1"
+  python3 - "$expected_id" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+expected_id = sys.argv[1]
+if not expected_id:
+    raise SystemExit(0)
+
+path = Path("state/last_result.json")
+if not path.exists():
+    raise SystemExit(1)
+
+payload = json.loads(path.read_text())
+raise SystemExit(0 if str(payload.get("experiment_id")) == expected_id else 1)
 PY
 }
 
@@ -73,13 +94,18 @@ kaggle_public = payload.get("kaggle_public_score")
 kaggle = payload.get("kaggle", {})
 gate_reason = kaggle.get("submission_gate_reason")
 
-print(f"Experiment: {experiment_id} ({status})")
 if expected_id and str(experiment_id) != expected_id:
-    print(f"Expected id: {expected_id}")
+    print(f"Result: no new recorded result for expected experiment {expected_id}")
+    print(f"Latest recorded result is experiment {experiment_id} ({status})")
+    print(f"Codex exit: {exit_code}")
+    print(f"Log: {log_path}")
+    raise SystemExit(0)
+
+print(f"Experiment: {experiment_id} ({status})")
 if notes:
     print(f"Notes: {notes}")
-if local_score is not None:
-    if score_std is not None:
+if local_score is not None and primary_metric_name:
+    if score_std is not None and scoring_method is not None:
         print(f"Primary metric: {primary_metric_name}={local_score:.6f} (std={score_std:.6f}, {scoring_method})")
     else:
         print(f"Primary metric: {primary_metric_name}={local_score:.6f} ({scoring_method})")
@@ -102,15 +128,56 @@ run_once() {
   local exit_code
 
   set +e
-  UV_CACHE_DIR="$UV_CACHE_DIR" "$CODEX_BIN" exec \
-    --cd "$ROOT_DIR" \
-    --dangerously-bypass-approvals-and-sandbox \
-    --skip-git-repo-check \
-    "$PROMPT" >"$log_path" 2>&1
+  python3 - "$ROOT_DIR" "$CODEX_BIN" "$PROMPT" "$UV_CACHE_DIR" "$CODEX_SESSION_TIMEOUT_SECONDS" "$log_path" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+root_dir, codex_bin, prompt, uv_cache_dir, timeout_seconds, log_path = sys.argv[1:]
+timeout_seconds = int(timeout_seconds)
+env = dict(os.environ)
+env["UV_CACHE_DIR"] = uv_cache_dir
+
+with Path(log_path).open("w") as log_handle:
+    process = subprocess.Popen(
+        [
+            codex_bin,
+            "exec",
+            "--cd",
+            root_dir,
+            "--dangerously-bypass-approvals-and-sandbox",
+            "--skip-git-repo-check",
+            prompt,
+        ],
+        cwd=root_dir,
+        env=env,
+        stdout=log_handle,
+        stderr=subprocess.STDOUT,
+        preexec_fn=os.setsid,
+        text=True,
+    )
+    try:
+        raise SystemExit(process.wait(timeout=timeout_seconds))
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            raise SystemExit(process.wait(timeout=10))
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            raise SystemExit(124)
+PY
   exit_code=$?
   set -e
 
+  if [[ $exit_code -eq 124 ]]; then
+    echo "Codex session timed out after ${CODEX_SESSION_TIMEOUT_SECONDS}s"
+  fi
   print_run_summary "$run_label" "$expected_id" "$log_path" "$exit_code"
+  if [[ -n "$expected_id" ]] && ! did_record_expected_experiment "$expected_id"; then
+    return 2
+  fi
   return "$exit_code"
 }
 

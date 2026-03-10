@@ -26,8 +26,8 @@ Maximize score.
 The primary inner-loop objective is the local score in `state/last_result.json`.
 This should now be a leakage-free scored metric:
 
-- `selection_method = cv` means mean outer-fold ROC AUC
-- `selection_method = holdout` means a scored holdout never used for early stopping
+- `selection_method = holdout` is the default cheap path and means a scored holdout never used for early stopping
+- `selection_method = cv` is slower and should be used only when explicitly promoting or validating a promising change
 
 If Kaggle is configured and the local result is a new best beyond `improvement_epsilon`, submit and record the public score as the outer-loop check.
 
@@ -44,8 +44,12 @@ For this first version:
 - adding a package is allowed if it is justified by the experiment
 - package additions follow the same rule as code changes: keep them only if the experiment improves, otherwise discard them
 - retraining from scratch each experiment is fine
-- bounded hyperparameter search inside one run is allowed if it stays simple and ends with one final scored model revision
+- do not run multi-preset sweeps, grid search, or Hyperopt-style search inside one experiment
+- one scored experiment should usually evaluate only one concrete model preset
 - changing model family, preprocessing, feature handling, and dependencies is allowed if it has a reasonable chance to improve score
+- prefer the cheap holdout path unless there is a strong reason to pay for CV
+- get to the scored run quickly; do not spend long stretches browsing or polishing before `./scripts/run_one.sh`
+- aim to keep the whole Codex session comfortably inside the loop timeout budget
 
 ## Run rules
 
@@ -59,8 +63,8 @@ One Codex session must do exactly one scored iteration:
    - threshold / calibration only if the scoring path actually uses it
 3. Avoid repeating a weak direction from recent history unless the setup changed materially.
 4. Prefer a higher-EV move over a tiny parameter nudge when the current history is flat.
-5. Make the code changes needed for that direction, normally in `model.py`.
-6. Run exactly one scored iteration through `./scripts/run_one.sh`.
+5. Make the smallest code change that cleanly tests that direction, normally in `model.py`.
+6. Run exactly one scored iteration through `./scripts/run_one.sh` as soon as the revision is ready.
 7. Read the updated state files and stop.
 
 Use the existing interface:
@@ -96,6 +100,7 @@ Use `./scripts/run_one.sh` or `uv run python ...`; do not rely on plain `python`
 - Keep the Kaggle submission path compatible with `submission.csv` and the existing state fields.
 - Prefer editing `model.py` over editing the harness.
 - Only change `experiment.py` when the stable harness itself needs fixing.
+- Default to one model preset per run and cheap holdout scoring unless the plan clearly calls for something heavier.
 - Do not rely on chat history. The repo state is the source of truth.
 - Stop after one scored iteration. Do not start a second run in the same Codex session.
 - Do not get stuck doing only micro-hyperparameter nudges if a stronger model or preprocessing change is more promising.
