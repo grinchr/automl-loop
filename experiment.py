@@ -32,6 +32,22 @@ RANDOM_SEED = 42
 VALIDATION_SIZE = 0.2
 DEFAULT_NOTES = "baseline logistic regression"
 DEFAULT_SUBMISSION_FILE = "submission.csv"
+SERVICE_COUNT_COLUMNS = [
+    "PhoneService",
+    "MultipleLines",
+    "OnlineSecurity",
+    "OnlineBackup",
+    "DeviceProtection",
+    "TechSupport",
+    "StreamingTV",
+    "StreamingMovies",
+]
+ENGINEERED_FEATURES = [
+    "service_yes_count",
+    "avg_monthly_charge",
+    "charge_delta",
+    "is_month_to_month_fiber",
+]
 MODEL_CONFIG = {
     "learning_rate": 0.05,
     "max_iter": 300,
@@ -154,11 +170,29 @@ def encode_binary_target(target_series: pd.Series) -> pd.Series:
 def build_feature_frame(
     train_df: pd.DataFrame,
     id_columns: List[str],
-    target_column: str,
+    target_column: Optional[str] = None,
 ) -> pd.DataFrame:
-    drop_columns = set(id_columns + [target_column])
+    drop_columns = set(id_columns)
+    if target_column is not None:
+        drop_columns.add(target_column)
     feature_columns = [column for column in train_df.columns if column not in drop_columns]
-    return train_df[feature_columns].copy()
+    feature_frame = train_df[feature_columns].copy()
+    return add_engineered_features(feature_frame)
+
+
+def add_engineered_features(feature_frame: pd.DataFrame) -> pd.DataFrame:
+    engineered_frame = feature_frame.copy()
+
+    engineered_frame["service_yes_count"] = sum(
+        (engineered_frame[column].astype("string") == "Yes").astype(int) for column in SERVICE_COUNT_COLUMNS
+    )
+    engineered_frame["avg_monthly_charge"] = engineered_frame["TotalCharges"] / engineered_frame["tenure"].clip(lower=1)
+    engineered_frame["charge_delta"] = engineered_frame["MonthlyCharges"] - engineered_frame["avg_monthly_charge"]
+    engineered_frame["is_month_to_month_fiber"] = (
+        (engineered_frame["Contract"].astype("string") == "Month-to-month")
+        & (engineered_frame["InternetService"].astype("string") == "Fiber optic")
+    ).astype(int)
+    return engineered_frame
 
 
 def infer_native_categorical_columns(feature_frame: pd.DataFrame) -> List[str]:
@@ -608,7 +642,7 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
     id_columns = infer_id_columns(train_df, test_df, sample_submission_df, target_column)
 
     feature_frame = build_feature_frame(train_df, id_columns=id_columns, target_column=target_column)
-    test_feature_frame = test_df[feature_frame.columns].copy()
+    test_feature_frame = build_feature_frame(test_df, id_columns=id_columns)
     feature_frame, test_feature_frame, categorical_columns, numeric_columns = prepare_native_categorical_features(
         train_features=feature_frame,
         test_features=test_feature_frame,
@@ -645,6 +679,7 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
                     "categorical": "shared pandas categories with native categorical splits",
                     "numeric": "median_impute",
                 },
+                "engineered_features": ENGINEERED_FEATURES,
                 "categorical_columns": categorical_columns,
                 "numeric_columns": numeric_columns,
             },
