@@ -22,6 +22,7 @@ from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder
+from sklearn.preprocessing import StandardScaler
 
 
 DATA_DIR = Path("data")
@@ -37,7 +38,7 @@ DEFAULT_NOTES = "baseline logistic regression"
 DEFAULT_SUBMISSION_FILE = "submission.csv"
 MODEL_CONFIG = {
     "solver": "saga",
-    "C": 1.0,
+    "C": 100.0,
     "max_iter": 400,
 }
 DEFAULT_KAGGLE_CONFIG = {
@@ -170,6 +171,7 @@ def build_pipeline(feature_frame: pd.DataFrame) -> Pipeline:
                 Pipeline(
                     steps=[
                         ("imputer", SimpleImputer(strategy="median")),
+                        ("scaler", StandardScaler()),
                     ]
                 ),
                 numeric_features,
@@ -620,7 +622,7 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
                 "params": dict(MODEL_CONFIG),
                 "preprocessing": {
                     "categorical": "most_frequent_impute + one_hot",
-                    "numeric": "median_impute",
+                    "numeric": "median_impute + standard_scale",
                 },
             },
         },
