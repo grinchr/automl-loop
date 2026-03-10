@@ -16,13 +16,12 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
 from sklearn.model_selection import train_test_split
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder
-from sklearn.preprocessing import StandardScaler
+from sklearn.preprocessing import OrdinalEncoder
 
 
 DATA_DIR = Path("data")
@@ -37,9 +36,14 @@ VALIDATION_SIZE = 0.2
 DEFAULT_NOTES = "baseline logistic regression"
 DEFAULT_SUBMISSION_FILE = "submission.csv"
 MODEL_CONFIG = {
-    "solver": "saga",
-    "C": 1000.0,
-    "max_iter": 400,
+    "learning_rate": 0.05,
+    "max_iter": 300,
+    "max_leaf_nodes": 63,
+    "min_samples_leaf": 100,
+    "l2_regularization": 1.0,
+    "early_stopping": True,
+    "validation_fraction": 0.1,
+    "n_iter_no_change": 20,
 }
 DEFAULT_KAGGLE_CONFIG = {
     "competition": None,
@@ -168,12 +172,7 @@ def build_pipeline(feature_frame: pd.DataFrame) -> Pipeline:
         transformers=[
             (
                 "numeric",
-                Pipeline(
-                    steps=[
-                        ("imputer", SimpleImputer(strategy="median", add_indicator=True)),
-                        ("scaler", StandardScaler()),
-                    ]
-                ),
+                Pipeline(steps=[("imputer", SimpleImputer(strategy="median"))]),
                 numeric_features,
             ),
             (
@@ -181,7 +180,14 @@ def build_pipeline(feature_frame: pd.DataFrame) -> Pipeline:
                 Pipeline(
                     steps=[
                         ("imputer", SimpleImputer(strategy="most_frequent")),
-                        ("encoder", OneHotEncoder(handle_unknown="ignore")),
+                        (
+                            "encoder",
+                            OrdinalEncoder(
+                                handle_unknown="use_encoded_value",
+                                unknown_value=-1,
+                                encoded_missing_value=-1,
+                            ),
+                        ),
                     ]
                 ),
                 categorical_features,
@@ -189,11 +195,16 @@ def build_pipeline(feature_frame: pd.DataFrame) -> Pipeline:
         ]
     )
 
-    model = LogisticRegression(
-        C=MODEL_CONFIG["C"],
+    model = HistGradientBoostingClassifier(
+        early_stopping=MODEL_CONFIG["early_stopping"],
+        l2_regularization=MODEL_CONFIG["l2_regularization"],
+        learning_rate=MODEL_CONFIG["learning_rate"],
         max_iter=MODEL_CONFIG["max_iter"],
+        max_leaf_nodes=MODEL_CONFIG["max_leaf_nodes"],
+        min_samples_leaf=MODEL_CONFIG["min_samples_leaf"],
+        n_iter_no_change=MODEL_CONFIG["n_iter_no_change"],
         random_state=RANDOM_SEED,
-        solver=MODEL_CONFIG["solver"],
+        validation_fraction=MODEL_CONFIG["validation_fraction"],
     )
 
     return Pipeline(
@@ -618,11 +629,11 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
             },
             "metrics": metrics,
             "model": {
-                "name": "logistic_regression",
+                "name": "hist_gradient_boosting",
                 "params": dict(MODEL_CONFIG),
                 "preprocessing": {
-                    "categorical": "most_frequent_impute + one_hot",
-                    "numeric": "median_impute + missing_indicator + standard_scale",
+                    "categorical": "most_frequent_impute + ordinal_encode",
+                    "numeric": "median_impute",
                 },
             },
         },
