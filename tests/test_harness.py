@@ -92,7 +92,7 @@ class HarnessTests(unittest.TestCase):
         self.assertIn("metrics", payload)
         self.assertIn("model", payload)
         self.assertEqual(payload["metrics"]["scoring_method"], "cv")
-        self.assertEqual(len(payload["metrics"]["fold_scores"]), 5)
+        self.assertEqual(len(payload["metrics"]["fold_scores"]), 3)
         self.assertIn("roc_auc_std", payload["metrics"])
         self.assertIn("candidate_results", payload["model"])
         self.assertEqual(list(artifacts["submission_df"].columns), ["id", "Churn"])

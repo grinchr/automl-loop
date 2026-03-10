@@ -12,7 +12,7 @@ from sklearn.model_selection import StratifiedKFold, train_test_split
 
 
 RANDOM_SEED = 42
-OUTER_CV_SPLITS = 5
+OUTER_CV_SPLITS = 3
 SCORED_HOLDOUT_SIZE = 0.2
 INNER_EVAL_SIZE = 0.1
 SERVICE_COUNT_COLUMNS = [
@@ -39,10 +39,16 @@ ENGINEERED_FEATURES = [
     "service_yes_count",
     "protection_yes_count",
     "streaming_yes_count",
+    "core_service_count",
     "avg_monthly_charge",
     "charge_delta",
+    "monthly_charge_per_service",
+    "total_charge_gap",
     "contract_payment_combo",
+    "contract_internet_combo",
+    "internet_payment_combo",
     "tenure_band",
+    "tenure_contract_combo",
     "monthly_charge_band",
     "internet_security_gap",
     "is_month_to_month_fiber",
@@ -140,26 +146,41 @@ def build_feature_frame(
 
 def add_engineered_features(feature_frame: pd.DataFrame) -> pd.DataFrame:
     engineered_frame = feature_frame.copy()
+    yes_indicator = lambda column: (engineered_frame[column].astype("string") == "Yes").fillna(False).astype(int)
+    has_internet_service = (engineered_frame["InternetService"].astype("string") != "No").fillna(False).astype(int)
+    has_phone_service = (engineered_frame["PhoneService"].astype("string") == "Yes").fillna(False).astype(int)
 
-    engineered_frame["service_yes_count"] = sum(
-        (engineered_frame[column].astype("string") == "Yes").astype(int) for column in SERVICE_COUNT_COLUMNS
-    )
-    engineered_frame["protection_yes_count"] = sum(
-        (engineered_frame[column].astype("string") == "Yes").astype(int) for column in PROTECTION_COLUMNS
-    )
-    engineered_frame["streaming_yes_count"] = sum(
-        (engineered_frame[column].astype("string") == "Yes").astype(int) for column in STREAMING_COLUMNS
+    engineered_frame["service_yes_count"] = sum(yes_indicator(column) for column in SERVICE_COUNT_COLUMNS)
+    engineered_frame["protection_yes_count"] = sum(yes_indicator(column) for column in PROTECTION_COLUMNS)
+    engineered_frame["streaming_yes_count"] = sum(yes_indicator(column) for column in STREAMING_COLUMNS)
+    engineered_frame["core_service_count"] = (
+        engineered_frame["service_yes_count"] + has_internet_service + has_phone_service
     )
     engineered_frame["avg_monthly_charge"] = engineered_frame["TotalCharges"] / engineered_frame["tenure"].clip(lower=1)
     engineered_frame["charge_delta"] = engineered_frame["MonthlyCharges"] - engineered_frame["avg_monthly_charge"]
+    engineered_frame["monthly_charge_per_service"] = engineered_frame["MonthlyCharges"] / engineered_frame[
+        "core_service_count"
+    ].clip(lower=1)
+    engineered_frame["total_charge_gap"] = (
+        engineered_frame["TotalCharges"] - (engineered_frame["MonthlyCharges"] * engineered_frame["tenure"])
+    )
     engineered_frame["contract_payment_combo"] = (
         engineered_frame["Contract"].astype("string") + "__" + engineered_frame["PaymentMethod"].astype("string")
+    )
+    engineered_frame["contract_internet_combo"] = (
+        engineered_frame["Contract"].astype("string") + "__" + engineered_frame["InternetService"].astype("string")
+    )
+    engineered_frame["internet_payment_combo"] = (
+        engineered_frame["InternetService"].astype("string") + "__" + engineered_frame["PaymentMethod"].astype("string")
     )
     engineered_frame["tenure_band"] = pd.cut(
         engineered_frame["tenure"],
         bins=[-1, 1, 6, 12, 24, 48, 72],
         labels=["0_1", "2_6", "7_12", "13_24", "25_48", "49_plus"],
     ).astype("string")
+    engineered_frame["tenure_contract_combo"] = (
+        engineered_frame["tenure_band"] + "__" + engineered_frame["Contract"].astype("string")
+    )
     engineered_frame["monthly_charge_band"] = pd.cut(
         engineered_frame["MonthlyCharges"],
         bins=[-1, 35, 70, 90, 200],
@@ -168,11 +189,11 @@ def add_engineered_features(feature_frame: pd.DataFrame) -> pd.DataFrame:
     engineered_frame["internet_security_gap"] = (
         (engineered_frame["InternetService"].astype("string") == "Fiber optic")
         & (engineered_frame["OnlineSecurity"].astype("string") != "Yes")
-    ).astype(int)
+    ).fillna(False).astype(int)
     engineered_frame["is_month_to_month_fiber"] = (
         (engineered_frame["Contract"].astype("string") == "Month-to-month")
         & (engineered_frame["InternetService"].astype("string") == "Fiber optic")
-    ).astype(int)
+    ).fillna(False).astype(int)
     engineered_frame["autopay_paperless_combo"] = (
         engineered_frame["PaperlessBilling"].astype("string")
         + "__"
@@ -261,6 +282,22 @@ def build_outer_cv_splits(
     return [(train_idx, valid_idx) for train_idx, valid_idx in splitter.split(placeholder, encoded_target)]
 
 
+def build_early_stop_split_indices(
+    train_indices: np.ndarray,
+    encoded_target: pd.Series,
+    fold_index: int,
+    validation_size: float = INNER_EVAL_SIZE,
+) -> Tuple[np.ndarray, np.ndarray]:
+    train_target = encoded_target.iloc[train_indices]
+    fit_indices, eval_indices = train_test_split(
+        train_indices,
+        test_size=validation_size,
+        random_state=RANDOM_SEED + fold_index,
+        stratify=train_target,
+    )
+    return np.asarray(fit_indices), np.asarray(eval_indices)
+
+
 def summarize_fold_metrics(fold_results: List[Dict[str, Any]], scoring_method: str) -> Dict[str, Any]:
     roc_aucs = [fold["roc_auc"] for fold in fold_results]
     accuracies = [fold["accuracy"] for fold in fold_results]
@@ -330,22 +367,19 @@ def evaluate_catboost_candidate_cv(
     best_iteration_counts: List[int] = []
 
     for fold_number, (train_indices, valid_indices) in enumerate(outer_splits, start=1):
+        inner_train_indices, inner_eval_indices = build_early_stop_split_indices(
+            train_indices,
+            encoded_target,
+            fold_number,
+        )
         train_features = feature_frame.iloc[train_indices].reset_index(drop=True)
         valid_features = feature_frame.iloc[valid_indices].reset_index(drop=True)
         train_target = encoded_target.iloc[train_indices].reset_index(drop=True)
         valid_target = encoded_target.iloc[valid_indices].reset_index(drop=True)
-
-        inner_train_features, inner_eval_features, inner_train_target, inner_eval_target = train_test_split(
-            train_features,
-            train_target,
-            test_size=INNER_EVAL_SIZE,
-            random_state=RANDOM_SEED + fold_number,
-            stratify=train_target,
-        )
-        inner_train_features = inner_train_features.reset_index(drop=True)
-        inner_eval_features = inner_eval_features.reset_index(drop=True)
-        inner_train_target = inner_train_target.reset_index(drop=True)
-        inner_eval_target = inner_eval_target.reset_index(drop=True)
+        inner_train_features = feature_frame.iloc[inner_train_indices].reset_index(drop=True)
+        inner_eval_features = feature_frame.iloc[inner_eval_indices].reset_index(drop=True)
+        inner_train_target = encoded_target.iloc[inner_train_indices].reset_index(drop=True)
+        inner_eval_target = encoded_target.iloc[inner_eval_indices].reset_index(drop=True)
 
         prepared_inner_train, prepared_frames, categorical_columns, numeric_columns = prepare_catboost_features(
             inner_train_features,
@@ -430,17 +464,16 @@ def evaluate_search_candidates_holdout(
 
     candidate_summaries: List[Dict[str, Any]] = []
     for candidate in SEARCH_CANDIDATES:
-        inner_search_features, inner_eval_features, inner_search_target, inner_eval_target = train_test_split(
-            search_features,
+        search_indices = np.arange(len(search_features))
+        inner_search_indices, inner_eval_indices = build_early_stop_split_indices(
+            search_indices,
             search_target,
-            test_size=INNER_EVAL_SIZE,
-            random_state=RANDOM_SEED,
-            stratify=search_target,
+            1,
         )
-        inner_search_features = inner_search_features.reset_index(drop=True)
-        inner_eval_features = inner_eval_features.reset_index(drop=True)
-        inner_search_target = inner_search_target.reset_index(drop=True)
-        inner_eval_target = inner_eval_target.reset_index(drop=True)
+        inner_search_features = search_features.iloc[inner_search_indices].reset_index(drop=True)
+        inner_eval_features = search_features.iloc[inner_eval_indices].reset_index(drop=True)
+        inner_search_target = search_target.iloc[inner_search_indices].reset_index(drop=True)
+        inner_eval_target = search_target.iloc[inner_eval_indices].reset_index(drop=True)
 
         prepared_search, prepared_frames, categorical_columns, numeric_columns = prepare_catboost_features(
             inner_search_features,
