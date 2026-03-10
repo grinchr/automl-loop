@@ -218,20 +218,20 @@ def build_model() -> HistGradientBoostingClassifier:
 
 def build_submission_frame(
     model: HistGradientBoostingClassifier,
-    test_df: pd.DataFrame,
+    test_raw_df: pd.DataFrame,
+    test_features: pd.DataFrame,
     sample_submission_df: pd.DataFrame,
-    feature_columns: List[str],
 ) -> Tuple[pd.DataFrame, str, List[str]]:
     prediction_column = sample_submission_df.columns[-1]
     submission_id_columns = list(sample_submission_df.columns[:-1])
 
     submission_df = sample_submission_df.copy()
     for column in submission_id_columns:
-        if column not in test_df.columns:
+        if column not in test_raw_df.columns:
             raise ValueError(f"Submission id column '{column}' is missing from test.csv")
-        submission_df[column] = test_df[column].values
+        submission_df[column] = test_raw_df[column].values
 
-    probabilities = model.predict_proba(test_df[feature_columns])[:, 1]
+    probabilities = model.predict_proba(test_features)[:, 1]
     submission_df[prediction_column] = probabilities
     return submission_df, prediction_column, submission_id_columns
 
@@ -533,9 +533,9 @@ def maybe_submit_to_kaggle(
     experiment_id: int,
     improved_best: bool,
     model: HistGradientBoostingClassifier,
-    test_df: pd.DataFrame,
+    test_raw_df: pd.DataFrame,
+    test_features: pd.DataFrame,
     sample_submission_df: pd.DataFrame,
-    feature_columns: List[str],
 ) -> Dict[str, Any]:
     should_submit, reason = should_submit_to_kaggle(experiment_id, kaggle_config, improved_best)
     submission_info: Dict[str, Any] = {
@@ -553,9 +553,9 @@ def maybe_submit_to_kaggle(
 
     submission_df, prediction_column, submission_id_columns = build_submission_frame(
         model=model,
-        test_df=test_df,
+        test_raw_df=test_raw_df,
+        test_features=test_features,
         sample_submission_df=sample_submission_df,
-        feature_columns=feature_columns,
     )
     submission_df.to_csv(submission_file, index=False)
 
@@ -650,10 +650,10 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
             },
         },
         {
-            "feature_columns": feature_frame.columns.tolist(),
             "pipeline": model,
             "sample_submission_df": sample_submission_df,
-            "test_df": test_feature_frame,
+            "test_features": test_feature_frame,
+            "test_raw_df": test_df,
         },
     )
 
@@ -712,9 +712,9 @@ def main() -> int:
             experiment_id=experiment_id,
             improved_best=improved_best,
             model=runtime_artifacts["pipeline"],
-            test_df=runtime_artifacts["test_df"],
+            test_raw_df=runtime_artifacts["test_raw_df"],
+            test_features=runtime_artifacts["test_features"],
             sample_submission_df=runtime_artifacts["sample_submission_df"],
-            feature_columns=runtime_artifacts["feature_columns"],
         )
         result["kaggle"] = kaggle_result
         result["kaggle_public_score"] = kaggle_result.get("kaggle_public_score")
