@@ -30,6 +30,7 @@ PRIMARY_METRIC_NAME = "roc_auc"
 PRIMARY_METRIC_DIRECTION = "maximize"
 RANDOM_SEED = 42
 VALIDATION_SIZE = 0.2
+MODEL_SELECTION_VALIDATION_SIZE = 0.15
 DEFAULT_NOTES = "baseline logistic regression"
 DEFAULT_SUBMISSION_FILE = "submission.csv"
 SERVICE_COUNT_COLUMNS = [
@@ -48,16 +49,49 @@ ENGINEERED_FEATURES = [
     "charge_delta",
     "is_month_to_month_fiber",
 ]
-MODEL_CONFIG = {
-    "learning_rate": 0.05,
-    "max_iter": 300,
-    "max_leaf_nodes": 63,
-    "min_samples_leaf": 100,
-    "l2_regularization": 1.0,
-    "early_stopping": True,
-    "validation_fraction": 0.1,
-    "n_iter_no_change": 20,
-}
+MODEL_CONFIGS = [
+    {
+        "learning_rate": 0.05,
+        "max_iter": 300,
+        "max_leaf_nodes": 63,
+        "min_samples_leaf": 100,
+        "l2_regularization": 1.0,
+        "early_stopping": True,
+        "validation_fraction": 0.1,
+        "n_iter_no_change": 20,
+    },
+    {
+        "learning_rate": 0.03,
+        "max_iter": 500,
+        "max_leaf_nodes": 127,
+        "min_samples_leaf": 60,
+        "l2_regularization": 0.0,
+        "early_stopping": True,
+        "validation_fraction": 0.1,
+        "n_iter_no_change": 30,
+    },
+    {
+        "learning_rate": 0.04,
+        "max_iter": 450,
+        "max_leaf_nodes": 95,
+        "min_samples_leaf": 80,
+        "l2_regularization": 0.1,
+        "early_stopping": True,
+        "validation_fraction": 0.1,
+        "n_iter_no_change": 25,
+    },
+    {
+        "learning_rate": 0.06,
+        "max_iter": 350,
+        "max_leaf_nodes": 95,
+        "min_samples_leaf": 50,
+        "l2_regularization": 0.0,
+        "early_stopping": True,
+        "validation_fraction": 0.1,
+        "n_iter_no_change": 20,
+    },
+]
+DEFAULT_MODEL_CONFIG = MODEL_CONFIGS[0]
 DEFAULT_KAGGLE_CONFIG = {
     "competition": None,
     "poll_interval_seconds": 15,
@@ -235,18 +269,18 @@ def prepare_native_categorical_features(
     return prepared_train, prepared_test, categorical_columns, numeric_columns
 
 
-def build_model() -> HistGradientBoostingClassifier:
+def build_model(model_config: Dict[str, Any]) -> HistGradientBoostingClassifier:
     return HistGradientBoostingClassifier(
         categorical_features="from_dtype",
-        early_stopping=MODEL_CONFIG["early_stopping"],
-        l2_regularization=MODEL_CONFIG["l2_regularization"],
-        learning_rate=MODEL_CONFIG["learning_rate"],
-        max_iter=MODEL_CONFIG["max_iter"],
-        max_leaf_nodes=MODEL_CONFIG["max_leaf_nodes"],
-        min_samples_leaf=MODEL_CONFIG["min_samples_leaf"],
-        n_iter_no_change=MODEL_CONFIG["n_iter_no_change"],
+        early_stopping=model_config["early_stopping"],
+        l2_regularization=model_config["l2_regularization"],
+        learning_rate=model_config["learning_rate"],
+        max_iter=model_config["max_iter"],
+        max_leaf_nodes=model_config["max_leaf_nodes"],
+        min_samples_leaf=model_config["min_samples_leaf"],
+        n_iter_no_change=model_config["n_iter_no_change"],
         random_state=RANDOM_SEED,
-        validation_fraction=MODEL_CONFIG["validation_fraction"],
+        validation_fraction=model_config["validation_fraction"],
     )
 
 
@@ -282,6 +316,38 @@ def evaluate_model(
         "log_loss": float(log_loss(target, probabilities)),
         "accuracy": float(accuracy_score(target, predictions)),
     }
+
+
+def select_model_config(
+    train_features: pd.DataFrame,
+    train_target: pd.Series,
+) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    inner_train_features, inner_valid_features, inner_train_target, inner_valid_target = train_test_split(
+        train_features,
+        train_target,
+        test_size=MODEL_SELECTION_VALIDATION_SIZE,
+        random_state=RANDOM_SEED,
+        stratify=train_target,
+    )
+
+    best_config = DEFAULT_MODEL_CONFIG
+    best_score = float("-inf")
+    selection_results: List[Dict[str, Any]] = []
+    for model_config in MODEL_CONFIGS:
+        model = build_model(model_config)
+        model.fit(inner_train_features, inner_train_target)
+        inner_score = float(roc_auc_score(inner_valid_target, model.predict_proba(inner_valid_features)[:, 1]))
+        selection_results.append(
+            {
+                "config": dict(model_config),
+                "inner_roc_auc": inner_score,
+            }
+        )
+        if inner_score > best_score:
+            best_score = inner_score
+            best_config = model_config
+
+    return dict(best_config), selection_results
 
 
 def get_git_metadata(repo_root: Path) -> Dict[str, Any]:
@@ -657,7 +723,8 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
         stratify=target,
     )
 
-    model = build_model()
+    selected_model_config, selection_results = select_model_config(train_features, train_target)
+    model = build_model(selected_model_config)
     model.fit(train_features, train_target)
     metrics = evaluate_model(model, valid_features, valid_target)
 
@@ -674,7 +741,7 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
             "metrics": metrics,
             "model": {
                 "name": "hist_gradient_boosting",
-                "params": dict(MODEL_CONFIG),
+                "params": selected_model_config,
                 "preprocessing": {
                     "categorical": "shared pandas categories with native categorical splits",
                     "numeric": "median_impute",
@@ -682,6 +749,11 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
                 "engineered_features": ENGINEERED_FEATURES,
                 "categorical_columns": categorical_columns,
                 "numeric_columns": numeric_columns,
+                "selection": {
+                    "strategy": "single_inner_holdout",
+                    "validation_size": MODEL_SELECTION_VALIDATION_SIZE,
+                    "candidate_results": selection_results,
+                },
             },
         },
         {
