@@ -15,13 +15,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
-from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import accuracy_score, log_loss, roc_auc_score
 from sklearn.model_selection import train_test_split
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OrdinalEncoder
 
 
 DATA_DIR = Path("data")
@@ -164,38 +161,49 @@ def build_feature_frame(
     return train_df[feature_columns].copy()
 
 
-def build_pipeline(feature_frame: pd.DataFrame) -> Pipeline:
-    numeric_features = feature_frame.select_dtypes(include=["number", "bool"]).columns.tolist()
-    categorical_features = [column for column in feature_frame.columns if column not in numeric_features]
+def infer_native_categorical_columns(feature_frame: pd.DataFrame) -> List[str]:
+    categorical_columns: List[str] = []
+    for column in feature_frame.columns:
+        series = feature_frame[column]
+        if pd.api.types.is_object_dtype(series) or pd.api.types.is_string_dtype(series):
+            categorical_columns.append(column)
+            continue
+        if pd.api.types.is_bool_dtype(series):
+            categorical_columns.append(column)
+            continue
+        if pd.api.types.is_numeric_dtype(series) and series.nunique(dropna=False) <= 2:
+            categorical_columns.append(column)
+    return categorical_columns
 
-    preprocessor = ColumnTransformer(
-        transformers=[
-            (
-                "numeric",
-                Pipeline(steps=[("imputer", SimpleImputer(strategy="median"))]),
-                numeric_features,
-            ),
-            (
-                "categorical",
-                Pipeline(
-                    steps=[
-                        ("imputer", SimpleImputer(strategy="most_frequent")),
-                        (
-                            "encoder",
-                            OrdinalEncoder(
-                                handle_unknown="use_encoded_value",
-                                unknown_value=-1,
-                                encoded_missing_value=-1,
-                            ),
-                        ),
-                    ]
-                ),
-                categorical_features,
-            ),
-        ]
-    )
 
-    model = HistGradientBoostingClassifier(
+def prepare_native_categorical_features(
+    train_features: pd.DataFrame,
+    test_features: pd.DataFrame,
+) -> Tuple[pd.DataFrame, pd.DataFrame, List[str], List[str]]:
+    prepared_train = train_features.copy()
+    prepared_test = test_features.copy()
+
+    categorical_columns = infer_native_categorical_columns(prepared_train)
+    numeric_columns = [column for column in prepared_train.columns if column not in categorical_columns]
+
+    if numeric_columns:
+        imputer = SimpleImputer(strategy="median")
+        prepared_train[numeric_columns] = imputer.fit_transform(prepared_train[numeric_columns])
+        prepared_test[numeric_columns] = imputer.transform(prepared_test[numeric_columns])
+
+    for column in categorical_columns:
+        train_values = prepared_train[column].astype("string").fillna("__missing__")
+        test_values = prepared_test[column].astype("string").fillna("__missing__")
+        categories = sorted(set(train_values.tolist()) | set(test_values.tolist()))
+        prepared_train[column] = pd.Categorical(train_values, categories=categories)
+        prepared_test[column] = pd.Categorical(test_values, categories=categories)
+
+    return prepared_train, prepared_test, categorical_columns, numeric_columns
+
+
+def build_model() -> HistGradientBoostingClassifier:
+    return HistGradientBoostingClassifier(
+        categorical_features="from_dtype",
         early_stopping=MODEL_CONFIG["early_stopping"],
         l2_regularization=MODEL_CONFIG["l2_regularization"],
         learning_rate=MODEL_CONFIG["learning_rate"],
@@ -207,16 +215,9 @@ def build_pipeline(feature_frame: pd.DataFrame) -> Pipeline:
         validation_fraction=MODEL_CONFIG["validation_fraction"],
     )
 
-    return Pipeline(
-        steps=[
-            ("preprocessor", preprocessor),
-            ("model", model),
-        ]
-    )
-
 
 def build_submission_frame(
-    model: Pipeline,
+    model: HistGradientBoostingClassifier,
     test_df: pd.DataFrame,
     sample_submission_df: pd.DataFrame,
     feature_columns: List[str],
@@ -235,7 +236,11 @@ def build_submission_frame(
     return submission_df, prediction_column, submission_id_columns
 
 
-def evaluate_model(model: Pipeline, features: pd.DataFrame, target: pd.Series) -> Dict[str, float]:
+def evaluate_model(
+    model: HistGradientBoostingClassifier,
+    features: pd.DataFrame,
+    target: pd.Series,
+) -> Dict[str, float]:
     probabilities = model.predict_proba(features)[:, 1]
     predictions = (probabilities >= 0.5).astype(int)
     return {
@@ -527,7 +532,7 @@ def maybe_submit_to_kaggle(
     kaggle_config: Dict[str, Any],
     experiment_id: int,
     improved_best: bool,
-    model: Pipeline,
+    model: HistGradientBoostingClassifier,
     test_df: pd.DataFrame,
     sample_submission_df: pd.DataFrame,
     feature_columns: List[str],
@@ -603,6 +608,11 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
     id_columns = infer_id_columns(train_df, test_df, sample_submission_df, target_column)
 
     feature_frame = build_feature_frame(train_df, id_columns=id_columns, target_column=target_column)
+    test_feature_frame = test_df[feature_frame.columns].copy()
+    feature_frame, test_feature_frame, categorical_columns, numeric_columns = prepare_native_categorical_features(
+        train_features=feature_frame,
+        test_features=test_feature_frame,
+    )
     target = encode_binary_target(train_df[target_column])
 
     train_features, valid_features, train_target, valid_target = train_test_split(
@@ -613,9 +623,9 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
         stratify=target,
     )
 
-    pipeline = build_pipeline(feature_frame)
-    pipeline.fit(train_features, train_target)
-    metrics = evaluate_model(pipeline, valid_features, valid_target)
+    model = build_model()
+    model.fit(train_features, train_target)
+    metrics = evaluate_model(model, valid_features, valid_target)
 
     return (
         {
@@ -632,16 +642,18 @@ def run_experiment(args: argparse.Namespace) -> Tuple[Dict[str, Any], Dict[str, 
                 "name": "hist_gradient_boosting",
                 "params": dict(MODEL_CONFIG),
                 "preprocessing": {
-                    "categorical": "most_frequent_impute + ordinal_encode",
+                    "categorical": "shared pandas categories with native categorical splits",
                     "numeric": "median_impute",
                 },
+                "categorical_columns": categorical_columns,
+                "numeric_columns": numeric_columns,
             },
         },
         {
             "feature_columns": feature_frame.columns.tolist(),
-            "pipeline": pipeline,
+            "pipeline": model,
             "sample_submission_df": sample_submission_df,
-            "test_df": test_df,
+            "test_df": test_feature_frame,
         },
     )
 
